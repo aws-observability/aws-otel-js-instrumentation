@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modifications Copyright The OpenTelemetry Authors. Licensed under the Apache License 2.0 License.
 
+if ((process.env.OTEL_AWS_LAMBDA_FAST_START || 'false').toLowerCase() === 'true') {
+  const { configureLiteMode } = require('./opentelemetry-lite-sdk');
+  configureLiteMode();
+  // @ts-expect-error: top-level return is valid in CommonJS (Node wraps modules in a function)
+  return;
+}
+
 // Short-term workaround to avoid Upsteam OTel emitting logs such as:
 // - `OTEL_TRACES_SAMPLER value "xray invalid, defaulting to always_on".`
 // OTel dependencies will always load a default Sampler configuration. Although unused, that
@@ -13,11 +20,12 @@ if (process.env.OTEL_TRACES_SAMPLER === 'xray') {
   useXraySampler = true;
 }
 
-import { diag, DiagConsoleLogger, metrics, trace } from '@opentelemetry/api';
+import { diag, DiagConsoleLogger, DiagLogger, metrics, trace } from '@opentelemetry/api';
 import { logs } from '@opentelemetry/api-logs';
 import { getNodeAutoInstrumentations, InstrumentationConfigMap } from '@opentelemetry/auto-instrumentations-node';
 import { getStringFromEnv, diagLogLevelFromString } from '@opentelemetry/core';
 import { Instrumentation } from '@opentelemetry/instrumentation';
+import { Resource } from '@opentelemetry/resources';
 import * as opentelemetry from '@opentelemetry/sdk-node';
 import { AwsOpentelemetryConfigurator } from './aws-opentelemetry-configurator';
 import {
@@ -33,11 +41,33 @@ import {
   INSTRUMENTATION_SHORT_NAME as VERCEL_AI_SHORT_NAME,
 } from './instrumentation/instrumentation-vercel-ai/instrumentation';
 import { applyInstrumentationPatches, customExtractor } from './patches/instrumentation-patch';
-import { getAwsRegionFromEnvironment, isAgentObservabilityEnabled } from './utils';
+import {
+  getAwsDnsSuffix,
+  getAwsRegionFromEnvironment,
+  isAgentObservabilityEnabled,
+  REDACTED_QUERY_PARAMS,
+} from './utils';
+
+// Upstream logs an error for every name in OTEL_NODE_{ENABLED,DISABLED}_INSTRUMENTATIONS that
+// isn't in its own instrumentation map, which includes our GenAI instrumentations:
+// https://github.com/open-telemetry/opentelemetry-js-contrib/blob/4e52a9053029304f271b7dbe1b07e7fb2b987e30/packages/auto-instrumentations-node/src/utils.ts#L226-L232
+const UNKNOWN_INSTRUMENTATION_ERRORS = new Set(
+  [LANGCHAIN_SHORT_NAME, OPENAI_AGENTS_SHORT_NAME, VERCEL_AI_SHORT_NAME].map(
+    name => `Provided instrumentation name "@opentelemetry/instrumentation-${name}" not found`
+  )
+);
+
+const diagLogger: DiagLogger = new DiagConsoleLogger();
+const consoleError = diagLogger.error.bind(diagLogger);
+diagLogger.error = (message: string, ...args: unknown[]): void => {
+  if (!UNKNOWN_INSTRUMENTATION_ERRORS.has(message)) {
+    consoleError(message, ...args);
+  }
+};
 
 const logLevelEnv = getStringFromEnv('OTEL_LOG_LEVEL');
 const logLevel = logLevelEnv ? diagLogLevelFromString(logLevelEnv) : undefined;
-diag.setLogger(new DiagConsoleLogger(), logLevel);
+diag.setLogger(diagLogger, logLevel);
 
 /*
 Sets up default environment variables and apply patches
@@ -145,18 +175,46 @@ export function setAwsDefaultEnvironmentVariables() {
     if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT) {
       const region = getAwsRegionFromEnvironment();
       if (region) {
+        // The AWS China partition serves these endpoints under a different DNS suffix, so build the
+        // default from the region's partition rather than hardcoding amazonaws.com.
+        const dnsSuffix = getAwsDnsSuffix(region);
+
         if (!process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT) {
-          process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = `https://xray.${region}.amazonaws.com/v1/traces`;
+          process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = `https://xray.${region}.${dnsSuffix}/v1/traces`;
         }
 
         if (!process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT) {
-          process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = `https://logs.${region}.amazonaws.com/v1/logs`;
+          process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = `https://logs.${region}.${dnsSuffix}/v1/logs`;
         }
       } else {
         diag.error(
           'AWS region could not be determined. OTLP endpoints will not be automatically configured. Please set AWS_REGION environment variable or configure OTLP endpoints manually.'
         );
       }
+    }
+
+    // No metrics endpoint is defaulted here on purpose. Metrics default to awsemf under agent
+    // observability, and pointing OTLP metrics at CloudWatch without being asked would start
+    // publishing billable custom metrics to a destination the user never named. Warn instead, so the
+    // case where someone opts into OTLP metrics without an endpoint is diagnosable rather than a
+    // silent failure loop against upstream's localhost default.
+    const metricsExporters = (process.env.OTEL_METRICS_EXPORTER ?? '').split(',').map(exporter => exporter.trim());
+
+    if (
+      metricsExporters.includes('otlp') &&
+      !process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT &&
+      !process.env.OTEL_EXPORTER_OTLP_ENDPOINT
+    ) {
+      const region = getAwsRegionFromEnvironment();
+      const example = region
+        ? `https://monitoring.${region}.${getAwsDnsSuffix(region)}/v1/metrics`
+        : 'https://monitoring.<region>.amazonaws.com/v1/metrics';
+
+      diag.warn(
+        'OTEL_METRICS_EXPORTER includes "otlp" but no metrics endpoint is configured, so metrics will be ' +
+          'exported to the default http://localhost:4318/v1/metrics. To send metrics directly to CloudWatch, ' +
+          `set OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=${example}`
+      );
     }
   }
 }
@@ -176,7 +234,7 @@ export const isUndiciPingRequest = (request: { path: string }) => request.path =
  * Wrapped in try/catch so a DI initialization failure can never break SDK startup —
  * the SAFETY tenet: DI must never take down the user's application. Exported for testing.
  */
-export function initializeDynamicInstrumentation(env: NodeJS.ProcessEnv): void {
+export function initializeDynamicInstrumentation(env: NodeJS.ProcessEnv, resource?: Resource): void {
   try {
     const { isMainThread } = require('worker_threads');
     const diEnabled = (env.OTEL_AWS_DYNAMIC_INSTRUMENTATION_ENABLED ?? 'false').trim().toLowerCase() === 'true';
@@ -187,7 +245,7 @@ export function initializeDynamicInstrumentation(env: NodeJS.ProcessEnv): void {
 
       // Defer startup to ensure OTel SDK is fully initialized (service name, environment resolved)
       setTimeout(() => {
-        diManager.initialize();
+        diManager.initialize(resource);
       }, 100);
     }
   } catch (diError) {
@@ -222,10 +280,15 @@ export const instrumentationConfigs: InstrumentationConfigMap = {
   '@opentelemetry/instrumentation-mongoose': {
     suppressInternalInstrumentation: true,
   },
-  ...(isAgentObservabilityEnabled() && {
-    '@opentelemetry/instrumentation-http': {
+  '@opentelemetry/instrumentation-http': {
+    // Redact AWS SigV4 credentials (and the upstream defaults) from captured URLs. See
+    // REDACTED_QUERY_PARAMS for why the full list must be provided here.
+    redactedQueryParams: REDACTED_QUERY_PARAMS,
+    ...(isAgentObservabilityEnabled() && {
       ignoreIncomingRequestHook: isHttpPingRequest,
-    },
+    }),
+  },
+  ...(isAgentObservabilityEnabled() && {
     '@opentelemetry/instrumentation-undici': {
       ignoreRequestHook: isUndiciPingRequest,
     },
@@ -266,7 +329,10 @@ try {
   diag.debug(`Environment variable OTEL_EXPORTER_OTLP_PROTOCOL is set to '${process.env.OTEL_EXPORTER_OTLP_PROTOCOL}'`);
   diag.info('AWS Distro of OpenTelemetry automatic instrumentation started successfully');
 
-  initializeDynamicInstrumentation(process.env);
+  // Pass the configured SDK Resource so DI can evaluate AttributeFilters against
+  // the application's real resource attributes (service.name, deployment.environment,
+  // and detector-contributed attributes such as cloud.region, host.name, etc.).
+  initializeDynamicInstrumentation(process.env, configuration.resource);
 
   // Initialize ServiceEvents deep observability instrumentation (main thread only).
   // When the DI manager spawns a Worker, Node re-runs `--require register` inside

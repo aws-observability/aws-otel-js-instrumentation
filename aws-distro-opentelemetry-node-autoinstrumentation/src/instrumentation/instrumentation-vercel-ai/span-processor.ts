@@ -14,6 +14,7 @@ import {
   ATTR_GEN_AI_REQUEST_MAX_TOKENS,
   ATTR_GEN_AI_REQUEST_MODEL,
   ATTR_GEN_AI_REQUEST_PRESENCE_PENALTY,
+  ATTR_GEN_AI_REQUEST_SEED,
   ATTR_GEN_AI_REQUEST_STOP_SEQUENCES,
   ATTR_GEN_AI_REQUEST_TEMPERATURE,
   ATTR_GEN_AI_REQUEST_TOP_K,
@@ -31,6 +32,7 @@ import {
   ATTR_GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
   ATTR_GEN_AI_USAGE_INPUT_TOKENS,
   ATTR_GEN_AI_USAGE_OUTPUT_TOKENS,
+  ATTR_GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
   GEN_AI_OPERATION_NAME_VALUE_CHAT,
   GEN_AI_OPERATION_NAME_VALUE_EMBEDDINGS,
   GEN_AI_OPERATION_NAME_VALUE_EXECUTE_TOOL,
@@ -41,23 +43,30 @@ import {
   GEN_AI_OUTPUT_TYPE_VALUE_JSON,
   GEN_AI_OUTPUT_TYPE_VALUE_TEXT,
 } from '../common/semconv';
-import { PROVIDER_MAP, serializeToJson } from '../common/instrumentation-utils';
+import {
+  AttributeMapping,
+  contentToParts,
+  resolveProviderName,
+  serializeToJson,
+  toToolAttributeValue,
+  tryParseJson,
+} from '../common/instrumentation-utils';
 import { LIB_VERSION } from '../../version';
 import { INSTRUMENTATION_NAME } from './instrumentation';
-import { AttributeMapping } from '../common/instrumentation-utils';
+import type { ModelMessage, Prompt } from 'ai';
 
 export class VercelAISpanProcessor implements SpanProcessor {
   // Span processor that translates VercelAI span attributes into OTel GenAI semantic conventions.
 
   // Vercel AI does not record whether a request was configured as an agentic workflow in its span attributes.
-  // We detect agents by tracking child spans if it either has tool use or multiple LLM calls.
-  private _spanIdToCounts: Map<string, { llmCalls: number; toolCalls: number }> = new Map();
+  // We detect agents by tracking child spans: declared tools, tool use, or multiple LLM calls.
+  private _spanIdToCounts: Map<string, { llmCalls: number; toolCalls: number; toolDefs: number }> = new Map();
 
   private static readonly ATTRIBUTE_MAP: AttributeMapping[] = [
     {
       from: 'ai.model.provider',
       to: ATTR_GEN_AI_PROVIDER_NAME,
-      transform: (v: string) => VercelAISpanProcessor.mapProviderName(v),
+      transform: (v: string) => resolveProviderName(v),
     },
     { from: 'ai.model.id', to: ATTR_GEN_AI_REQUEST_MODEL },
     { from: 'ai.telemetry.functionId', to: ATTR_GEN_AI_AGENT_NAME },
@@ -66,12 +75,25 @@ export class VercelAISpanProcessor implements SpanProcessor {
     { from: 'ai.usage.tokens', to: ATTR_GEN_AI_USAGE_INPUT_TOKENS },
     { from: 'ai.usage.outputTokens', to: ATTR_GEN_AI_USAGE_OUTPUT_TOKENS },
     { from: 'ai.usage.completionTokens', to: ATTR_GEN_AI_USAGE_OUTPUT_TOKENS },
+    { from: 'ai.usage.outputTokenDetails.reasoningTokens', to: ATTR_GEN_AI_USAGE_REASONING_OUTPUT_TOKENS },
+    { from: 'ai.usage.reasoningTokens', to: ATTR_GEN_AI_USAGE_REASONING_OUTPUT_TOKENS },
     { from: 'ai.usage.inputTokenDetails.cacheReadTokens', to: ATTR_GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS },
+    { from: 'ai.usage.cachedInputTokens', to: ATTR_GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS },
     { from: 'ai.usage.inputTokenDetails.cacheWriteTokens', to: ATTR_GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS },
+    // Some AI SDK versions emit both ai.* and gen_ai.* finish-reason attributes,
+    // but copy non-canonical values such as "tool-calls" into the gen_ai.* destination.
+    // Override that destination with the normalized value from the ai.* source.
+    {
+      from: 'ai.finishReason',
+      to: ATTR_GEN_AI_RESPONSE_FINISH_REASONS,
+      transform: (v: string) => [VercelAISpanProcessor.mapFinishReason(v)],
+      overrideDestinationIfExists: true,
+    },
     {
       from: 'ai.response.finishReason',
       to: ATTR_GEN_AI_RESPONSE_FINISH_REASONS,
       transform: (v: string) => [VercelAISpanProcessor.mapFinishReason(v)],
+      overrideDestinationIfExists: true,
     },
     { from: 'ai.response.id', to: ATTR_GEN_AI_RESPONSE_ID },
     { from: 'ai.response.model', to: ATTR_GEN_AI_RESPONSE_MODEL },
@@ -82,6 +104,7 @@ export class VercelAISpanProcessor implements SpanProcessor {
     { from: 'ai.settings.topK', to: ATTR_GEN_AI_REQUEST_TOP_K },
     { from: 'ai.settings.frequencyPenalty', to: ATTR_GEN_AI_REQUEST_FREQUENCY_PENALTY },
     { from: 'ai.settings.presencePenalty', to: ATTR_GEN_AI_REQUEST_PRESENCE_PENALTY },
+    { from: 'ai.settings.seed', to: ATTR_GEN_AI_REQUEST_SEED },
     { from: 'ai.settings.stopSequences', to: ATTR_GEN_AI_REQUEST_STOP_SEQUENCES },
     {
       from: 'ai.prompt.messages',
@@ -96,12 +119,40 @@ export class VercelAISpanProcessor implements SpanProcessor {
     {
       from: 'ai.response.text',
       to: ATTR_GEN_AI_OUTPUT_MESSAGES,
-      transform: (v: string, attrs: Record<string, any>) => VercelAISpanProcessor.formatOutputMessages(v, attrs),
+      transform: (v: string, attrs: Record<string, unknown>) => VercelAISpanProcessor.formatOutputMessages(v, attrs),
+    },
+    {
+      from: 'ai.result.text',
+      to: ATTR_GEN_AI_OUTPUT_MESSAGES,
+      transform: (v: string, attrs: Record<string, unknown>) => VercelAISpanProcessor.formatOutputMessages(v, attrs),
     },
     {
       from: 'ai.response.object',
       to: ATTR_GEN_AI_OUTPUT_MESSAGES,
-      transform: (v: string, attrs: Record<string, any>) => VercelAISpanProcessor.formatOutputMessages(v, attrs),
+      transform: (v: string, attrs: Record<string, unknown>) => VercelAISpanProcessor.formatOutputMessages(v, attrs),
+    },
+    {
+      from: 'ai.result.object',
+      to: ATTR_GEN_AI_OUTPUT_MESSAGES,
+      transform: (v: string, attrs: Record<string, unknown>) => VercelAISpanProcessor.formatOutputMessages(v, attrs),
+    },
+    {
+      from: 'ai.response.reasoning',
+      to: ATTR_GEN_AI_OUTPUT_MESSAGES,
+      transform: (_v: string, attrs: Record<string, unknown>) =>
+        VercelAISpanProcessor.formatOutputMessages(undefined, attrs),
+    },
+    {
+      from: 'ai.response.toolCalls',
+      to: ATTR_GEN_AI_OUTPUT_MESSAGES,
+      transform: (_v: string, attrs: Record<string, unknown>) =>
+        VercelAISpanProcessor.formatOutputMessages(undefined, attrs),
+    },
+    {
+      from: 'ai.result.toolCalls',
+      to: ATTR_GEN_AI_OUTPUT_MESSAGES,
+      transform: (_v: string, attrs: Record<string, unknown>) =>
+        VercelAISpanProcessor.formatOutputMessages(undefined, attrs),
     },
     {
       from: 'ai.prompt.tools',
@@ -113,12 +164,12 @@ export class VercelAISpanProcessor implements SpanProcessor {
     {
       from: 'ai.toolCall.args',
       to: ATTR_GEN_AI_TOOL_CALL_ARGUMENTS,
-      transform: (v: string) => VercelAISpanProcessor.unwrapJsonString(v),
+      transform: (v: unknown) => toToolAttributeValue(typeof v === 'string' ? tryParseJson(v) : v),
     },
     {
       from: 'ai.toolCall.result',
       to: ATTR_GEN_AI_TOOL_CALL_RESULT,
-      transform: (v: string) => VercelAISpanProcessor.unwrapJsonString(v),
+      transform: (v: unknown) => toToolAttributeValue(typeof v === 'string' ? tryParseJson(v) : v),
     },
   ];
 
@@ -154,7 +205,8 @@ export class VercelAISpanProcessor implements SpanProcessor {
     if (span.instrumentationScope?.name !== 'ai') return;
 
     const attrs = span.attributes;
-    const operationId = attrs['ai.operationId'] as string | undefined;
+    const rawOperationId = (attrs['ai.operationId'] ?? attrs['operation.name']) as string | undefined;
+    const operationId = rawOperationId?.split(' ')[0];
 
     if (!operationId || !operationId.startsWith('ai.')) return;
 
@@ -167,11 +219,15 @@ export class VercelAISpanProcessor implements SpanProcessor {
     ) {
       const parentSpanId = span.parentSpanContext?.spanId;
       if (parentSpanId) {
-        const signals = this._spanIdToCounts.get(parentSpanId) ?? { llmCalls: 0, toolCalls: 0 };
+        const signals = this._spanIdToCounts.get(parentSpanId) ?? { llmCalls: 0, toolCalls: 0, toolDefs: 0 };
         if (operationId === 'ai.toolCall') {
           signals.toolCalls++;
         } else {
           signals.llmCalls++;
+          const tools = attrs['ai.prompt.tools'];
+          if (Array.isArray(tools) && tools.length > 0) {
+            signals.toolDefs++;
+          }
         }
         this._spanIdToCounts.set(parentSpanId, signals);
       }
@@ -189,7 +245,8 @@ export class VercelAISpanProcessor implements SpanProcessor {
     for (const mapping of VercelAISpanProcessor.ATTRIBUTE_MAP) {
       if (!mapping.to) continue;
       const value = attrs[mapping.from];
-      if (value != null && !mutableAttrs[mapping.to]) {
+      const destinationExists = Object.prototype.hasOwnProperty.call(mutableAttrs, mapping.to);
+      if (value != null && (mapping.overrideDestinationIfExists || !destinationExists)) {
         const mapped = mapping.transform ? mapping.transform(value, mutableAttrs) : value;
         if (mapped != null) {
           mutableAttrs[mapping.to] = mapped;
@@ -249,48 +306,55 @@ export class VercelAISpanProcessor implements SpanProcessor {
    * connected to a Generative AI model invokes the concept of an agent."
    * See: https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-agent-spans/
    *
-   * We detect this if the LLM used any tools or made more than one LLM call.
+   * We detect this if the LLM had tools available, used any, or made more than one LLM call.
    */
   private isAgentSpan(span: ReadableSpan): boolean {
     const spanId = span.spanContext().spanId;
     const signals = this._spanIdToCounts.get(spanId);
     this._spanIdToCounts.delete(spanId);
     if (!signals) return false;
-    return signals.toolCalls > 0 || signals.llmCalls > 1;
+    return signals.toolDefs > 0 || signals.toolCalls > 0 || signals.llmCalls > 1;
   }
 
   private static formatInputMessages(value: string): string | undefined {
     try {
-      const messages = typeof value === 'string' ? JSON.parse(value) : value;
-      if (!Array.isArray(messages)) return value;
-      const formatted = messages.map((msg: any) => {
-        const parts: Array<Record<string, unknown>> = [];
-        if (typeof msg.content === 'string') {
-          parts.push({ type: 'text', content: msg.content });
-        } else if (Array.isArray(msg.content)) {
-          for (const part of msg.content) {
-            if (part.type === 'text') {
-              parts.push({ type: 'text', content: part.text ?? part.content ?? '' });
-            } else if (part.type === 'tool-call' || part.type === 'tool_call') {
-              parts.push({
-                type: 'tool_call',
-                id: part.toolCallId ?? part.id ?? null,
-                name: part.toolName ?? part.name ?? '',
-                arguments:
-                  typeof part.args === 'string' ? VercelAISpanProcessor.unwrapJsonString(part.args) : part.args,
-              });
-            } else if (part.type === 'tool-result' || part.type === 'tool_call_response') {
-              parts.push({
-                type: 'tool_call_response',
-                id: part.toolCallId ?? part.id ?? null,
-                response: part.result ?? part.response ?? '',
-              });
-            } else {
-              parts.push(part);
-            }
-          }
+      const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+
+      let messages: ModelMessage[];
+      if (Array.isArray(parsed)) {
+        messages = parsed as ModelMessage[];
+      } else if (parsed && typeof parsed === 'object') {
+        const {
+          system,
+          prompt,
+          messages: promptMessages,
+        } = parsed as {
+          system?: Prompt['system'];
+          prompt?: string | ModelMessage[];
+          messages?: ModelMessage[];
+        };
+        messages = [];
+        for (const entry of Array.isArray(system) ? system : [system]) {
+          if (entry == null) continue;
+          messages.push(
+            typeof entry === 'object' ? { role: 'system', content: entry.content } : { role: 'system', content: entry }
+          );
         }
-        return { role: msg.role, parts };
+        if (Array.isArray(prompt)) {
+          messages.push(...prompt);
+        } else if (prompt != null) {
+          messages.push({ role: 'user', content: prompt });
+        }
+        if (Array.isArray(promptMessages)) {
+          messages.push(...promptMessages);
+        }
+        if (messages.length === 0) return value;
+      } else {
+        return value;
+      }
+
+      const formatted = messages.map(msg => {
+        return { role: msg.role, parts: VercelAISpanProcessor._formatMessageParts(msg.content) };
       });
       return serializeToJson(formatted);
     } catch {
@@ -298,18 +362,91 @@ export class VercelAISpanProcessor implements SpanProcessor {
     }
   }
 
-  private static formatOutputMessages(value: string, attrs: Record<string, any>): string {
+  private static formatOutputMessages(value: unknown, attrs: Record<string, unknown>): string {
+    const rawFinishReason = attrs['ai.response.finishReason'] ?? attrs['ai.finishReason'];
     const finishReason =
-      typeof attrs['ai.response.finishReason'] === 'string'
-        ? VercelAISpanProcessor.mapFinishReason(attrs['ai.response.finishReason'])
-        : 'stop';
+      typeof rawFinishReason === 'string' ? VercelAISpanProcessor.mapFinishReason(rawFinishReason) : 'stop';
+    const parts: Array<Record<string, unknown>> = [];
+    const reasoning = attrs['ai.response.reasoning'];
+    if (reasoning != null) {
+      parts.push(
+        ...VercelAISpanProcessor._formatMessageParts(
+          typeof reasoning === 'string' ? { type: 'reasoning', text: reasoning } : reasoning
+        )
+      );
+    }
+
+    const output =
+      attrs['ai.response.text'] ??
+      attrs['ai.result.text'] ??
+      attrs['ai.response.object'] ??
+      attrs['ai.result.object'] ??
+      value;
+    parts.push(...VercelAISpanProcessor._formatMessageParts(output));
+
+    const rawToolCalls = attrs['ai.response.toolCalls'] ?? attrs['ai.result.toolCalls'];
+    const toolCalls = typeof rawToolCalls === 'string' ? tryParseJson(rawToolCalls) : rawToolCalls;
+    if (Array.isArray(toolCalls)) {
+      parts.push(...VercelAISpanProcessor._formatMessageParts(toolCalls));
+    }
     return serializeToJson([
       {
         role: 'assistant',
-        parts: [{ type: 'text', content: value }],
+        parts,
         finish_reason: finishReason,
       },
     ]);
+  }
+
+  private static _formatMessageParts(content: unknown): Array<Record<string, unknown>> {
+    const blocks = Array.isArray(content) ? content : [content];
+    return blocks.flatMap(block => {
+      if (!block || typeof block !== 'object') return contentToParts(block);
+      const value = block as Record<string, unknown>;
+      if (value.type === 'reasoning') {
+        return contentToParts({
+          type: 'reasoning',
+          reasoning: value.text ?? value.reasoning ?? value.thinking ?? value.content,
+        });
+      }
+      if (
+        value.type === 'tool-call' ||
+        value.type === 'tool_call' ||
+        (value.type == null && value.toolCallId != null && value.toolName != null)
+      ) {
+        const args = value.input ?? value.args ?? value.arguments ?? {};
+        return [
+          {
+            type: 'tool_call',
+            id: value.toolCallId ?? value.id ?? null,
+            name: value.toolName ?? value.name ?? '',
+            arguments: typeof args === 'string' ? tryParseJson(args) : args,
+          },
+        ];
+      }
+      if (value.type === 'tool-result' || value.type === 'tool_call_response') {
+        return [
+          {
+            type: 'tool_call_response',
+            id: value.toolCallId ?? value.id ?? null,
+            response: value.result ?? value.response ?? '',
+          },
+        ];
+      }
+      if (
+        value.type === 'file' &&
+        typeof value.mediaType === 'string' &&
+        value.mediaType.startsWith('image/') &&
+        typeof value.data === 'string'
+      ) {
+        return contentToParts(
+          value.data.startsWith('data:') || value.data.includes('://')
+            ? { type: 'image_url', image_url: { url: value.data } }
+            : { type: 'image', media_type: value.mediaType, data: value.data }
+        );
+      }
+      return contentToParts(value);
+    });
   }
 
   private static formatToolDefinitions(tools: any): string | undefined {
@@ -322,8 +459,10 @@ export class VercelAISpanProcessor implements SpanProcessor {
           name: def.name,
         };
         if (def.description) result.description = def.description;
-        if (def.inputSchema) {
-          const { $schema, additionalProperties, ...params } = def.inputSchema;
+        // Tool schemas moved from parameters to inputSchema in AI SDK v5.
+        const schema = def.inputSchema ?? def.parameters;
+        if (schema) {
+          const { $schema, additionalProperties, ...params } = schema;
           result.parameters = params;
         }
         return result;
@@ -365,26 +504,12 @@ export class VercelAISpanProcessor implements SpanProcessor {
       case 'error':
         return 'error';
       case 'other':
-      case 'unknown':
         return 'stop';
+      case 'unknown':
+        return 'unknown';
       default:
         return reason;
     }
-  }
-
-  private static mapProviderName(provider: string): string {
-    if (!provider) return provider;
-    const lower = provider.toLowerCase();
-
-    if (PROVIDER_MAP[lower]) return PROVIDER_MAP[lower];
-
-    for (const [prefix, mapped] of Object.entries(PROVIDER_MAP)) {
-      if (lower.startsWith(prefix + '.') || lower.startsWith(prefix + '-')) {
-        return mapped;
-      }
-    }
-
-    return provider;
   }
 
   private static inferOutputType(operationId: string): string | undefined {
@@ -395,16 +520,5 @@ export class VercelAISpanProcessor implements SpanProcessor {
       return GEN_AI_OUTPUT_TYPE_VALUE_JSON;
     }
     return undefined;
-  }
-
-  private static unwrapJsonString(value: string): string {
-    try {
-      const parsed = JSON.parse(value);
-      if (typeof parsed === 'string') return parsed;
-      if (typeof parsed === 'object' && parsed !== null) return JSON.stringify(parsed);
-      return value;
-    } catch {
-      return value;
-    }
   }
 }

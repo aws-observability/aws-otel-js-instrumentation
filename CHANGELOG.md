@@ -13,6 +13,106 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+## v0.15.0 - 2026-11-20
+
+- fix: in Lambda, treat empty `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` values as
+  unset, so traces fall back to the X-Ray UDP exporter again instead of being dropped
+  ([#598](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/598))
+- feat: in Amazon Bedrock AgentCore Runtime (`AWS_EXECUTION_ENV=AWS_BedrockAgentCore_Runtime`), use the new
+  `SnapshotSafeIdGenerator`. Like the upstream `RandomIdGenerator`, it generates fully random trace and span IDs, but
+  reads them from `/dev/urandom` instead of `Math.random()`, so sessions restored from the same memory snapshot don't
+  repeat IDs.
+  ([#597](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/597))
+
+## v0.14.0 - 2026-11-18
+
+- fix(langchain): record `gen_ai.tool.definitions` (name, description, and parameters) on LangChain/LangGraph
+  chat spans for tools bound to the model, covering the OpenAI, Bedrock Converse, Anthropic, Google Gemini, and
+  Cohere tool formats and legacy OpenAI functions
+  ([#588](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/588))
+- fix: in Lambda, treat `OTEL_EXPORTER_OTLP_ENDPOINT` as a custom trace endpoint, as the OTLP exporter
+  spec requires. Setting only the generic endpoint previously fell back to the X-Ray UDP exporter, so
+  traces never reached the configured collector
+  ([#298](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/298))
+- fix: support AWS China partition endpoints (`amazonaws.com.cn`) for collector-less X-Ray and
+  CloudWatch Logs OTLP export
+  ([#569](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/569))
+- fix: with `OTEL_AWS_HTTP_OPERATION_PATHS` set, child spans now inherit the overridden operation from their server
+  span, so dependency metrics are reported under the same operation as the service metrics instead of the original span name
+  ([#573](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/573))
+- fix(exporter): serialize SigV4 exports so that overlapping exports no longer send one batch's body
+  with another batch's signature. This affected flushes that produced two or more batches, and
+  flushes that overlapped an export already in flight, where telemetry was silently dropped or
+  duplicated
+  ([#568](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/568))
+- fix: apply the reduced Lambda span export batch size only to the UDP exporter, since it exists to
+  keep UDP datagrams under 64KB. In Lambda, every non-UDP exporter is affected, including gRPC and
+  protobuf exporters sending to a local collector: batches now hold up to the upstream default of
+  512 spans instead of 10
+  ([#568](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/568))
+- fix(exporter): clear a stale `x-amz-security-token` before signing, which could previously survive
+  from one signed request into the next
+  ([#568](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/568))
+- feat(metrics): sign collector-less OTLP metrics with SigV4 when exporting to the CloudWatch metrics
+  endpoint. Requires `OTEL_METRICS_EXPORTER=otlp`,
+  `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=http/protobuf` and
+  `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=https://monitoring.<region>.amazonaws.com/v1/metrics`, plus
+  the `cloudwatch:PutMetricData` permission
+  ([#570](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/570))
+- feat(exporter): add the `otlp/sigv4` exporter for `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER` and
+  `OTEL_LOGS_EXPORTER`, which signs every OTLP request with SigV4 whatever the endpoint and replaces a configured
+  `Authorization` header. The signing service defaults to `xray`, `monitoring` or `logs` and can be overridden with
+  `AWS_<SIGNAL>_EXPORTER_SERVICE` or `AWS_EXPORTER_SERVICE`
+  ([#582](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/582))
+
+## v0.13.0 - 2026-09-14
+
+- feat: redact span, span event, and span link attributes via AWS_REDACT_SPAN_ATTRIBUTES
+  ([#550](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/550))
+- fix(agentic): fail open when instrumentation wrapping fails
+  ([#553](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/553))
+- fix(langchain): remove runtime dependency on `@langchain/core`
+  ([#551](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/551))
+- fix(vercel-ai): map missing AI SDK telemetry to OTel GenAI attributes and output messages
+  ([#543](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/543))
+- fix(agent-observability): only demote duplicate nested GenAI client spans
+  ([#544](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/544))
+- fix(vercel-ai): honor disabled instrumentation settings when registering the span processor
+  ([#539](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/539))
+- fix(vercel-ai): normalize ai.prompt input messages and treat declared tools as an agent signal
+  ([#536](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/536))
+- fix(agent-observability): suppress invalid instrumentation startup logs
+  ([#531](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/531))
+- test(agent-observability): validate the oldest and latest supported LangChain and OpenAI Agents releases,
+  plus the latest release from each supported Vercel AI SDK major, across supported Node.js versions
+  ([#526](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/526))
+- fix(vercel-ai): align AI SDK compatibility
+  ([#529](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/529))
+- feat(agent-observability): capture the first user message and final agent response on OpenAI Agents and
+  LangChain `invoke_agent` spans
+- fix(openai-agents): translate generation spans across model providers
+  ([#524](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/524))
+- fix(agent-observability): preserve structured tool values, binary content, and typed multimodal/reasoning
+  message parts in native GenAI instrumentation
+- feat: attribute presigned S3 URLs as `AWS::S3` dependencies in Application Signals, opt-in via
+  `OTEL_AWS_APPLICATION_SIGNALS_PRESIGNED_URL_ATTRIBUTION_ENABLED`
+  ([#515](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/515))
+- fix: redact AWS presigned URL credentials from span attributes
+  ([#514](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/514))
+- feat(serviceevents): accept bare package tokens (e.g. `myapp`, `src/myapp`) in
+  `OTEL_AWS_SERVICE_EVENTS_PACKAGES_INCLUDE`/`_EXCLUDE`, not just `**/…/**` globs
+  ([#507](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/507))
+- feat: support lite mode on ESM handlers and Node.js 24
+  ([#502](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/502))
+- fix(serviceevents): key the incident-snapshot dedup hash on operation + bounded throw-site origin (`basename.function`)
+  ([#509](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/509))
+- refactor(serviceevents): make the endpoint span processor framework-agnostic
+- fix(serviceevents): gate incident trace correlation on the SAMPLED flag and harden incident dedup/rate-limiting
+- feat: feat: add OTel lite SDK for Lambda cold start optimization
+  ([#493](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/493))
+
+## v0.12.0 - 2026-06-18
+
 - feat: add ServiceEvents deep observability instrumentation — endpoint, function-call,
   deployment, and incident-snapshot telemetry with profiling support
   ([#467](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/467))

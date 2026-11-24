@@ -11,16 +11,9 @@ import {
   trace,
   Span,
   Tracer,
-  SpanStatusCode,
-  defaultTextMapSetter,
 } from '@opentelemetry/api';
+import { Instrumentation } from '@opentelemetry/instrumentation';
 import {
-  Instrumentation,
-  InstrumentationNodeModuleDefinition,
-  InstrumentationNodeModuleFile,
-} from '@opentelemetry/instrumentation';
-import {
-  AwsInstrumentation,
   AwsSdkInstrumentationConfig,
   NormalizedRequest,
   NormalizedResponse,
@@ -37,9 +30,7 @@ import {
 } from './aws/services/bedrock';
 import { BedrockAgentCoreServiceExtension } from './aws/services/bedrock-agentcore';
 import type { AwsLambdaInstrumentation } from '@opentelemetry/instrumentation-aws-lambda';
-import type { Command as AwsV3Command } from '@aws-sdk/types';
 import { LoggerProvider } from '@opentelemetry/api-logs';
-import { suppressTracing } from '@opentelemetry/core';
 
 export const traceContextEnvironmentKey = '_X_AMZN_TRACE_ID';
 export const AWSXRAY_TRACE_ID_HEADER_CAPITALIZED = 'X-Amzn-Trace-Id';
@@ -382,8 +373,11 @@ export type ExtendedAwsLambdaInstrumentation = AwsLambdaInstrumentation & {
 };
 
 // Patch AWS Lambda Instrumentation
-// 1. Override the upstream private _endSpan method to remove the unnecessary metric force-flush error message
-//    https://github.com/open-telemetry/opentelemetry-js-contrib/blob/main/plugins/node/opentelemetry-instrumentation-aws-lambda/src/instrumentation.ts#L358-L398
+// 1. Override the upstream private _endInvocationSpanAndFlush method to also force flush logs before the handler
+//    completes. Upstream only force flushes traces and metrics, so without this the OTLP log batch is stranded in
+//    the BatchLogRecordProcessor when the Lambda execution environment freezes, and is only exported on a later
+//    invocation's thaw.
+//    https://github.com/open-telemetry/opentelemetry-js-contrib/blob/main/packages/instrumentation-aws-lambda/src/instrumentation.ts
 // 2. Support setting logger provider and force flushing logs
 function patchAwsLambdaInstrumentation(instrumentation: Instrumentation): void {
   if (instrumentation) {
@@ -417,30 +411,19 @@ function patchAwsLambdaInstrumentation(instrumentation: Instrumentation): void {
       return undefined;
     };
 
-    (instrumentation as ExtendedAwsLambdaInstrumentation)['_endSpan'] = function (
-      span: Span,
+    (instrumentation as ExtendedAwsLambdaInstrumentation)['_endInvocationSpanAndFlush'] = function (
+      invocationSpan: Span,
       err: string | Error | null | undefined,
-      callback: () => void
+      callback: () => void,
+      additionalSpans?: Span[]
     ) {
-      if (err) {
-        span.recordException(err);
+      if (additionalSpans) {
+        for (const s of additionalSpans) {
+          this['_endSpan'](s, err);
+        }
       }
 
-      let errMessage;
-      if (typeof err === 'string') {
-        errMessage = err;
-      } else if (err) {
-        errMessage = err.message;
-      }
-      if (errMessage) {
-        span.setStatus({
-          code: SpanStatusCode.ERROR,
-          message: errMessage,
-        });
-      }
-
-      span.end();
-
+      this['_endSpan'](invocationSpan, err);
       const flushers = [];
       if (this['_traceForceFlusher']) {
         flushers.push(this['_traceForceFlusher']());
@@ -469,165 +452,8 @@ function patchAwsLambdaInstrumentation(instrumentation: Instrumentation): void {
   }
 }
 
-// Override the upstream private _getV3SmithyClientSendPatch method to add middlewares to inject X-Ray Trace Context into HTTP Headers and to extract account access key id and region for cross-account support
-// https://github.com/open-telemetry/opentelemetry-js-contrib/blob/instrumentation-aws-sdk-v0.48.0/plugins/node/opentelemetry-instrumentation-aws-sdk/src/aws-sdk.ts#L373-L384
-const V3_CLIENT_CONFIG_KEY = Symbol('opentelemetry.instrumentation.aws-sdk.client.config');
-type V3PluginCommand = AwsV3Command<any, any, any, any, any> & {
-  [V3_CLIENT_CONFIG_KEY]?: any;
-};
-// Symbol to prevent infinite recursion during credential capture
-// When we extract credentials, the AWS SDK may need to make additional AWS API calls
-// (e.g., sts:AssumeRoleWithWebIdentity) which go through the same instrumented 'send' method.
-// Without this flag, each credential request would trigger another credential extraction attempt,
-// creating an infinite loop of nested AWS SDK calls.
-export const SKIP_CREDENTIAL_CAPTURE_KEY = Symbol('skip-credential-capture');
+import { applySmithySendPatch } from './smithy-send-patch';
+
 function patchAwsSdkInstrumentation(instrumentation: Instrumentation): void {
-  if (instrumentation) {
-    const awsInstrumentation = instrumentation as AwsInstrumentation;
-
-    // TODO: Remove this @smithy/core>=3.24.0 backport once open-telemetry/opentelemetry-js-contrib#3530
-    // ships in a released @opentelemetry/instrumentation-aws-sdk (>0.73.0) and we upgrade to it.
-    //
-    // Backports open-telemetry/opentelemetry-js-contrib#3530 (unreleased as of instrumentation-aws-sdk@0.73.0)
-    // and layers ADOT's X-Ray + credential-capture middleware on top. @smithy/core@3.24.0+ (via
-    // @smithy/smithy-client@4.13.0+) moved `Client` into the `@smithy/core` client bundle and made
-    // `constructStack` a closed-over local, so upstream's `@smithy/middleware-stack` constructStack patch
-    // no longer fires and no spans are produced. The fix: hook the `@smithy/core` client bundle (see
-    // patchSmithyCoreClientBundle below) and call `patchV3MiddlewareStack` directly inside the send patch.
-    awsInstrumentation['_getV3SmithyClientSendPatch'] = function (
-      this: AwsInstrumentation,
-      original: (...args: unknown[]) => Promise<any>
-    ) {
-      const self = this as any;
-      return function send(this: any, command: V3PluginCommand, ...args: unknown[]): Promise<any> {
-        // Add middleware once per client instance; 'send' may be called multiple times.
-        if (!this.__adotMiddlewarePatched) {
-          if (this.middlewareStack) {
-            // 1st arg is moduleVersion, only surfaced to a user preRequestHook; not needed here.
-            self.patchV3MiddlewareStack(undefined, this.middlewareStack);
-          }
-          this.middlewareStack?.add(
-            (next: any, context: any) => async (middlewareArgs: any) => {
-              propagation.inject(otelContext.active(), middlewareArgs.request.headers, defaultTextMapSetter);
-              // Need to set capitalized version of the trace id to ensure that the Recursion Detection Middleware
-              // of aws-sdk-js-v3 will detect the propagated X-Ray Context
-              // See: https://github.com/aws/aws-sdk-js-v3/blob/v3.768.0/packages/middleware-recursion-detection/src/index.ts#L13
-              const xrayTraceId = middlewareArgs.request.headers[AWSXRAY_TRACE_ID_HEADER];
-
-              if (xrayTraceId) {
-                middlewareArgs.request.headers[AWSXRAY_TRACE_ID_HEADER_CAPITALIZED] = xrayTraceId;
-                delete middlewareArgs.request.headers[AWSXRAY_TRACE_ID_HEADER];
-              }
-              const result = await next(middlewareArgs);
-              return result;
-            },
-            {
-              step: 'build',
-              name: '_adotInjectXrayContextMiddleware',
-              override: true,
-            }
-          );
-
-          this.middlewareStack?.add(
-            (next: any, context: any) => async (middlewareArgs: any) => {
-              const activeContext = otelContext.active();
-              // Skip credential extraction if this is a nested call from another credential extraction
-              // This prevents infinite recursion when credential providers make AWS API calls
-              if (activeContext.getValue(SKIP_CREDENTIAL_CAPTURE_KEY)) {
-                return await next(middlewareArgs);
-              }
-              const span = trace.getSpan(activeContext);
-
-              if (span) {
-                // suppressTracing prevents span generation for internal credential extraction calls
-                // which are implementation details and not relevant to the application's telemetry
-                const suppressedContext = suppressTracing(activeContext).setValue(SKIP_CREDENTIAL_CAPTURE_KEY, true);
-                // Skip credential extraction if the context is not injectable
-                if (suppressedContext.getValue(SKIP_CREDENTIAL_CAPTURE_KEY)) {
-                  await otelContext.with(suppressedContext, async () => {
-                    try {
-                      const credsProvider = this.config.credentials;
-                      if (credsProvider instanceof Function) {
-                        const credentials = await credsProvider();
-                        if (credentials?.accessKeyId) {
-                          span.setAttribute(AWS_ATTRIBUTE_KEYS.AWS_AUTH_ACCOUNT_ACCESS_KEY, credentials.accessKeyId);
-                        }
-                      }
-                      if (this.config.region instanceof Function) {
-                        const region = await this.config.region();
-                        if (region) {
-                          span.setAttribute(AWS_ATTRIBUTE_KEYS.AWS_AUTH_REGION, region);
-                        }
-                      }
-                    } catch (err) {
-                      diag.debug('Failed to get auth account access key and region:', err);
-                    }
-                  });
-                }
-              }
-
-              return await next(middlewareArgs);
-            },
-            {
-              step: 'build',
-              name: '_adotExtractSignerCredentials',
-              override: true,
-            }
-          );
-          this.__adotMiddlewarePatched = true;
-        }
-
-        command[V3_CLIENT_CONFIG_KEY] = this.config;
-        return original.apply(this, [command, ...args]);
-      };
-    };
-
-    patchSmithyCoreClientBundle(awsInstrumentation);
-  }
-}
-
-/*
- * Hooks `@smithy/core`'s client bundle so `Client.prototype.send` is patched for @smithy/core>=3.24.0,
- * where the `Client` class moved out of `@smithy/smithy-client` (the only location upstream's init() hooks).
- *
- * init() runs in the AwsInstrumentation constructor, before applyInstrumentationPatches, so we can't add
- * to its module list normally. We append a module definition and register through the instrumentation's
- * existing require-in-the-middle singleton (the same path enable() uses) rather than a standalone Hook —
- * a second require interceptor breaks other module-mockers in the suite (e.g. proxyquire). register.ts
- * patches before any AWS SDK client loads, so the hook is in place before `@smithy/core` is required.
- */
-function patchSmithyCoreClientBundle(awsInstrumentation: AwsInstrumentation): void {
-  try {
-    const instr = awsInstrumentation as any;
-
-    const clientBundleFile = new InstrumentationNodeModuleFile(
-      '@smithy/core/dist-cjs/submodules/client/index.js',
-      ['>=3.24.0'],
-      instr['patchV3SmithyClient'].bind(instr),
-      instr['unpatchV3SmithyClient'].bind(instr)
-    );
-    const smithyCoreModule = new InstrumentationNodeModuleDefinition(
-      '@smithy/core',
-      ['>=3.24.0'],
-      undefined,
-      undefined,
-      [clientBundleFile]
-    );
-
-    if (Array.isArray(instr._modules)) {
-      instr._modules.push(smithyCoreModule);
-    }
-
-    const singleton = instr._requireInTheMiddleSingleton;
-    if (singleton && typeof singleton.register === 'function') {
-      const onRequire = (exports: any, name: string, baseDir?: string) =>
-        instr._onRequire(smithyCoreModule, exports, name, baseDir);
-      const hook = singleton.register('@smithy/core', onRequire);
-      if (Array.isArray(instr._hooks) && hook) {
-        instr._hooks.push(hook);
-      }
-    }
-  } catch (e) {
-    diag.debug('Failed to register @smithy/core client bundle patch for AWS SDK instrumentation', e);
-  }
+  applySmithySendPatch(instrumentation);
 }

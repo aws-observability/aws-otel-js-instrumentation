@@ -409,14 +409,9 @@ export class OpenTelemetryTracingProcessor implements TracingProcessor {
   private _setToolDefinitions(entry: SpanEntry, spanData: SpanData): void {
     const data = spanData as Record<string, any>;
     if (data.type === 'agent') {
+      // Without a recorded model request the agent's tool list is unknown, so the attribute is omitted.
       const recorded = entry.agentSpan?.toolDefinitions;
-      if (recorded === undefined) {
-        // Without a model request, AgentSpanData only exposes tool names.
-        const names = Array.isArray(data.tools) ? data.tools.map((name: string) => ({ type: 'tool', name })) : [];
-        this._setToolDefinitionsAttribute(entry.otelSpan, this._serializeToolDefinitions(names));
-      } else if (recorded) {
-        this._setToolDefinitionsAttribute(entry.otelSpan, recorded);
-      }
+      if (recorded) this._setToolDefinitionsAttribute(entry.otelSpan, recorded);
       return;
     }
     if (data.type !== 'response' && data.type !== 'generation') return;

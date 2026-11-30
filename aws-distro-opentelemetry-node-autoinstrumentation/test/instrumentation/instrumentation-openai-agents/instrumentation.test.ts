@@ -489,9 +489,8 @@ const { OPENAI_RESPONSES_API_CHAT_RESPONSE } = require(${JSON.stringify(
         },
       ]);
 
-      const toolDefinitions = JSON.parse(exportedAgentSpan!.attributes[ATTR_GEN_AI_TOOL_DEFINITIONS] as string);
-      await validateOtelGenaiSchema(toolDefinitions, 'gen-ai-tool-definitions');
-      expect(toolDefinitions).toEqual([{ type: 'tool', name: 'get_order' }]);
+      // No model request was recorded, so the agent's tool names alone don't produce tool definitions.
+      expect(exportedAgentSpan!.attributes[ATTR_GEN_AI_TOOL_DEFINITIONS]).toBeUndefined();
 
       expect(exportedAgentSpan!.attributes['open_ai.agent.handoffs']).toEqual(['ReturnsAgent']);
       expect(exportedAgentSpan!.attributes['open_ai.agent.tools']).toBeUndefined();

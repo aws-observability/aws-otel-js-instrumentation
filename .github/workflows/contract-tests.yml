@@ -18,8 +18,6 @@ on:
         description: "Git ref to check out. Defaults to the triggering SHA."
 
     secrets:
-      DOCKERHUB_USERNAME:
-        required: false
       DOCKERHUB_TOKEN:
         required: false
 permissions:

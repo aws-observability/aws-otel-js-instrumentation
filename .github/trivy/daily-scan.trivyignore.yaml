@@ -51,3 +51,13 @@ vulnerabilities:
     purls:
       - "pkg:npm/minimatch@9.0.9"
     expired_at: 2026-12-31
+  - id: CVE-2026-137199
+    statement: "cross-spawn command injection on Windows when spawning batch files, in the published v0.15.0 image. Pulled in via @opentelemetry/auto-instrumentations-node > @opentelemetry/resource-detector-gcp > gcp-metadata > gaxios > rimraf > glob > foreground-child. The image runs on Linux only. Fixed in 7.1.0; a fresh image build resolves 7.1.2. Remove once an image with the fix is published. https://avd.aquasec.com/nvd/cve-2026-137199"
+    purls:
+      - "pkg:npm/cross-spawn@7.0.6"
+    expired_at: 2026-12-31
+  - id: CVE-2026-140006
+    statement: "minimatch.escape() output can match more or less than the literal input. Transitive dependency; the fix is in a new major version (11.0.8). https://avd.aquasec.com/nvd/cve-2026-140006"
+    purls:
+      - "pkg:npm/minimatch@9.0.9"
+    expired_at: 2026-12-31

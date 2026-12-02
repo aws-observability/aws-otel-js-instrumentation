@@ -56,3 +56,8 @@ vulnerabilities:
     purls:
       - "pkg:npm/cross-spawn@7.0.6"
     expired_at: 2026-12-31
+  - id: CVE-2026-140006
+    statement: "minimatch.escape() output can match more or less than the literal input. Transitive dependency; the fix is in a new major version (11.0.8). https://avd.aquasec.com/nvd/cve-2026-140006"
+    purls:
+      - "pkg:npm/minimatch@9.0.9"
+    expired_at: 2026-12-31

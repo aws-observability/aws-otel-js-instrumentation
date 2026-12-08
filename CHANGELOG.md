@@ -13,6 +13,12 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- fix: stop re-binding the meter provider to the instrumentations after `NodeSDK.start()` has already bound it. The
+  duplicate binding registered a second observable callback on every instrument, which made
+  `@opentelemetry/instrumentation-runtime-node` report `nodejs.eventloop.utilization` as 1 on every export, even from a
+  completely idle process
+  ([#609](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/609))
+
 ## v0.15.0 - 2026-11-20
 
 - fix: in Lambda, treat empty `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` values as

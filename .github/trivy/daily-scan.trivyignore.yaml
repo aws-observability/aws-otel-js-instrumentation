@@ -71,3 +71,8 @@ vulnerabilities:
     purls:
       - "pkg:npm/glob@10.5.0"
     expired_at: 2026-12-31
+  - id: CVE-2026-137197
+    statement: "cross-spawn command injection on Windows when the command is not a plain program name or path, in the published v0.15.0 image. Third and last of the 2026-12 cross-spawn cluster, with CVE-2026-137199 (#604) and CVE-2026-137198 (#607): same dependency path, same Windows-only exposure, and the image runs on Linux only. Fixed in 7.1.1 - a higher floor than the 7.1.0 the other two need - and a fresh image build resolves 7.1.2, which clears all three. Remove once an image with the fix is published. https://avd.aquasec.com/nvd/cve-2026-137197"
+    purls:
+      - "pkg:npm/cross-spawn@7.0.6"
+    expired_at: 2026-12-31

@@ -13,6 +13,9 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- Add Node.js 26 support and list `nodejs26.x` in the Lambda layer compatible runtimes
+  ([#TBD](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/TBD))
+
 ## v0.15.0 - 2026-11-20
 
 - fix: in Lambda, treat empty `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` values as

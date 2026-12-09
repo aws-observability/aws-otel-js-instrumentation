@@ -14,7 +14,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 ## Unreleased
 
 - Add Node.js 26 support and list `nodejs26.x` in the Lambda layer compatible runtimes
-  ([#TBD](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/TBD))
+  ([#612](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/612))
 
 ## v0.15.0 - 2026-11-20
 

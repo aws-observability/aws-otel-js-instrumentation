@@ -27,3 +27,9 @@ variable "architecture" {
   description = "Lambda function architecture, valid values are arm64 or x86_64"
   default     = "x86_64"
 }
+
+variable "lambda_role_arn" {
+  type        = string
+  description = "ARN of an existing IAM role to use as the Lambda execution role. If empty, a new role is created."
+  default     = ""
+}

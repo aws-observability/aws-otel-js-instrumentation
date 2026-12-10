@@ -263,8 +263,21 @@ export class OpenAIAgentsInstrumentation extends InstrumentationBase<OpenAIAgent
               if (typeof fn !== 'function') return original.apply(this, args);
 
               const sdkContext = new SdkCurrentSpanContext(context.active(), resolveSdkContext);
-              args[fnIndex] = function (this: any, ...fnArgs: any[]) {
-                return context.with(sdkContext, () => fn.apply(this, fnArgs));
+              const outerTrace = getCurrentTrace();
+              args[fnIndex] = async function (this: any, ...fnArgs: any[]) {
+                // getOrCreateTrace reuses an existing trace without opening a scope of its own.
+                const sdkTrace = getCurrentTrace();
+                try {
+                  return await context.with(sdkContext, () => fn.apply(this, fnArgs));
+                } catch (error) {
+                  // The SDK only ends a trace when its scope returns, so a run that throws never
+                  // reaches onTraceEnd. End the workflow span here so it is still exported.
+                  // see: https://github.com/openai/openai-agents-js/blob/v0.8.5/packages/agents-core/src/tracing/context.ts (_wrapFunctionWithTraceLifecycle)
+                  if (sdkTrace && sdkTrace !== outerTrace) {
+                    instrumentation._processor?.endWorkflowWithError(sdkTrace.traceId, error);
+                  }
+                  throw error;
+                }
               };
               return original.apply(this, args);
             };

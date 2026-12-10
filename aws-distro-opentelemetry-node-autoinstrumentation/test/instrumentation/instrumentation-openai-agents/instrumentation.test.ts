@@ -1258,6 +1258,37 @@ const { OPENAI_RESPONSES_API_CHAT_RESPONSE } = require(${JSON.stringify(
       expect(taskSpan.name).toBe('invoke_workflow Triage');
       expect(taskSpan.parentSpanContext?.spanId).toBe(sessionSpan.spanContext().spanId);
     });
+
+    it('merges an unnamed task into an unnamed trace whether the SDK uses null or undefined', async () => {
+      const processor = new OpenTelemetryTracingProcessor(trace.getTracer('openai-agents-task-merge-test'), false);
+      const sdkTrace = { traceId: 'trace_1', name: undefined } as any;
+      const task = sdkSpan('task_1', null, { type: 'task', name: null });
+
+      await processor.onTraceStart(sdkTrace);
+      await processor.onSpanStart(task);
+      await processor.onSpanEnd(task);
+      await processor.onTraceEnd(sdkTrace);
+
+      expect(getTestSpans().map(span => span.name)).toEqual([GEN_AI_OPERATION_NAME_VALUE_INVOKE_WORKFLOW]);
+    });
+
+    // Apps call the SDK's forceFlush mid-process, e.g. at the end of each serverless invocation.
+    it('keeps in-flight spans parented and ended across forceFlush', async () => {
+      const processor = new OpenTelemetryTracingProcessor(trace.getTracer('openai-agents-force-flush-test'), false);
+      const sdkTrace = { traceId: 'trace_1', name: 'Order workflow' } as any;
+      const agent = sdkSpan('agent_1', null, { type: 'agent', name: 'OrderAgent' });
+
+      await processor.onTraceStart(sdkTrace);
+      await processor.onSpanStart(agent);
+      await processor.forceFlush();
+      await processor.onSpanEnd(agent);
+      await processor.onTraceEnd(sdkTrace);
+
+      const [agentSpan, workflowSpan] = getTestSpans();
+      expect(agentSpan.name).toBe('invoke_agent OrderAgent');
+      expect(workflowSpan.name).toBe('invoke_workflow Order workflow');
+      expect(agentSpan.parentSpanContext?.spanId).toBe(workflowSpan.spanContext().spanId);
+    });
   });
 
   describe('error handling', function () {
@@ -1279,6 +1310,25 @@ const { OPENAI_RESPONSES_API_CHAT_RESPONSE } = require(${JSON.stringify(
       const spans = getTestSpans();
       const errorSpans = spans.filter((s: ReadableSpan) => s.status.code === SpanStatusCode.ERROR);
       expect(errorSpans.length).toBeGreaterThanOrEqual(1);
+    });
+
+    // The SDK skips trace.end() when a non-streamed run throws, so onTraceEnd never runs for it.
+    it('ends the workflow span with error status when a run fails', async () => {
+      const agent = new Agent({ name: 'ErrorAgent', instructions: 'Be helpful.', model: OPENAI_MODEL });
+      const runner = createRunner([OPENAI_RESPONSES_API_ERROR_RESPONSE], 500);
+
+      await expect(runner.run(agent, 'Hello')).rejects.toThrow();
+
+      const spans = getTestSpans();
+      const workflowSpan = spans.find(
+        span => span.attributes[ATTR_GEN_AI_OPERATION_NAME] === GEN_AI_OPERATION_NAME_VALUE_INVOKE_WORKFLOW
+      );
+      expect(workflowSpan).toBeDefined();
+      expect(workflowSpan!.status.code).toBe(SpanStatusCode.ERROR);
+      expect(new Set(spans.map(span => span.spanContext().traceId)).size).toBe(1);
+      const agentSpan = spans.find(span => span.name === 'invoke_agent ErrorAgent');
+      expect(agentSpan!.parentSpanContext?.spanId).toBe(workflowSpan!.spanContext().spanId);
+      expect((instrumentation._processor as any)._workflowMap.size).toBe(0);
     });
   });
 

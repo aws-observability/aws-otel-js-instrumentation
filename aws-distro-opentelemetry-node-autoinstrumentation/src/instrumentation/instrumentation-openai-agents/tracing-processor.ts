@@ -189,6 +189,17 @@ export class OpenTelemetryTracingProcessor implements TracingProcessor {
     entry.otelSpan.end();
   }
 
+  // Ends the workflow span of a trace whose run threw. The SDK skips onTraceEnd in that case.
+  endWorkflowWithError(traceId: string, error: unknown): void {
+    const entry = this._workflowMap.get(traceId);
+    if (!entry) return;
+    this._workflowMap.delete(traceId);
+    const message = error instanceof Error ? error.message : String(error);
+    entry.otelSpan.setStatus({ code: SpanStatusCode.ERROR, message });
+    entry.otelSpan.recordException({ message });
+    entry.otelSpan.end();
+  }
+
   async onSpanStart(sdkSpan: SdkSpan<SpanData>): Promise<void> {
     if (this._disabled) return;
 
@@ -208,7 +219,8 @@ export class OpenTelemetryTracingProcessor implements TracingProcessor {
       workflowEntry &&
       (spanData.type as string) === 'task' &&
       !workflowEntry.hasTaskSpan &&
-      (spanData as Record<string, any>).name === workflowEntry.name
+      // Normalize null and undefined so an unnamed trace still merges with its unnamed task.
+      ((spanData as Record<string, any>).name ?? undefined) === (workflowEntry.name ?? undefined)
     ) {
       workflowEntry.hasTaskSpan = true;
       this._setStartAttributes(workflowEntry.otelSpan, spanData);
@@ -261,9 +273,10 @@ export class OpenTelemetryTracingProcessor implements TracingProcessor {
     this._workflowMap.clear();
   }
 
-  async forceFlush(): Promise<void> {
-    this._spanMap.clear();
-  }
+  // Spans are exported by the OTel span processors, so there is nothing to flush here. Clearing the
+  // maps would orphan the spans of runs still in flight, since apps call forceFlush mid-process,
+  // e.g. at the end of each serverless invocation.
+  async forceFlush(): Promise<void> {}
 
   private _getSpanNameAndKind(spanData: SpanData): { name: string; kind: SpanKind } {
     const data = spanData as Record<string, any>;

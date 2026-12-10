@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [ '18', '20', '22', '24' ]
+        node-version: [ '18', '20', '22', '24', '26' ]
     uses: aws-observability/aws-application-signals-test-framework/.github/workflows/node-ec2-adot-di-test.yml@main
     secrets: inherit
     with:
@@ -84,7 +84,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [ '18', '20', '22', '24' ]
+        node-version: [ '18', '20', '22', '24', '26' ]
     needs: [ upload-main-build ]
     uses: aws-observability/aws-application-signals-test-framework/.github/workflows/node-ec2-default-test.yml@main
     secrets: inherit
@@ -139,7 +139,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runtime: [ nodejs18.x, nodejs20.x, nodejs22.x, nodejs24.x ]
+        runtime: [ nodejs18.x, nodejs20.x, nodejs22.x, nodejs24.x, nodejs26.x ]
     uses: aws-observability/aws-application-signals-test-framework/.github/workflows/node-lambda-test.yml@main
     secrets: inherit
     with:

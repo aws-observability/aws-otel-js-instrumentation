@@ -323,6 +323,9 @@ export class OpenAIAgentsInstrumentation extends InstrumentationBase<OpenAIAgent
     for (const key of TRACE_SCOPE_FUNCTIONS) {
       if (typeof moduleExports[key] !== 'function') continue;
       tryUnwrap(() => this._unwrap(moduleExports, key), `OpenAI Agents ${key}`);
+    }
+  }
+
   // Runs model calls in a context carrying the ModelRequest so the processor can record its tool
   // definitions, which the SDK does not expose on generation or response span data.
   private _wrapModelsWithRequestContext(moduleExports: any, classNames: string[]): any {

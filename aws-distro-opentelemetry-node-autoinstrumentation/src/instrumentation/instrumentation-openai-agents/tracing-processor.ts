@@ -114,6 +114,7 @@ interface SpanEntry {
   agentSpan?: AgentSpanCaptureState;
   // Set when this SDK span reuses its trace's workflow span, which ends with the trace instead.
   isWorkflowSpan?: boolean;
+  modelRequest?: Record<string, any>;
 }
 
 interface WorkflowEntry {
@@ -122,7 +123,6 @@ interface WorkflowEntry {
   name?: string;
   // Whether a top-level task span has already been merged into this workflow span.
   hasTaskSpan: boolean;
-  modelRequest?: Record<string, any>;
 }
 
 export class OpenTelemetryTracingProcessor implements TracingProcessor {

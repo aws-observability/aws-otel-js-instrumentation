@@ -18,6 +18,12 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
   when no other span is active. HTTP calls made while reading a streamed model response are now parented to their
   `chat` span instead of starting separate traces
   ([#601](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/601))
+- feat(openai-agents): record `gen_ai.tool.definitions` for the tools and handoffs sent to the model on chat and
+  `invoke_agent` spans, for Responses API, Chat Completions, and AI SDK models, including streamed responses.
+  Description and parameters are recorded only with content capture on. The `invoke_agent` span omits the
+  attribute if the agent's tool list changes between turns. Chat Completions and AI SDK chat spans previously had
+  no tool definitions, and agent spans only had tool names. Agents without tools no longer record an empty list
+  ([#590](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/590))
 
 ## v0.15.0 - 2026-11-20
 

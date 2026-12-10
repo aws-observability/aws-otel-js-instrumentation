@@ -13,7 +13,7 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
-- fix(openai-agents): record `gen_ai.tool.definitions` for the tools and handoffs sent to the model on chat and
+- feat(openai-agents): record `gen_ai.tool.definitions` for the tools and handoffs sent to the model on chat and
   `invoke_agent` spans, for Responses API, Chat Completions, and AI SDK models, including streamed responses.
   Description and parameters are recorded only with content capture on. The `invoke_agent` span omits the
   attribute if the agent's tool list changes between turns. Chat Completions and AI SDK chat spans previously had

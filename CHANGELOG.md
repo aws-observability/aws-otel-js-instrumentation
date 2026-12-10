@@ -13,6 +13,8 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- Add Node.js 26 support and list `nodejs26.x` in the Lambda layer compatible runtimes
+  ([#612](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/612))
 - feat(openai-agents): record `gen_ai.tool.definitions` for the tools and handoffs sent to the model on chat and
   `invoke_agent` spans, for Responses API, Chat Completions, and AI SDK models, including streamed responses.
   Description and parameters are recorded only with content capture on. The `invoke_agent` span omits the

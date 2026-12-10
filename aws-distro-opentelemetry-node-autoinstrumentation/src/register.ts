@@ -20,7 +20,7 @@ if (process.env.OTEL_TRACES_SAMPLER === 'xray') {
   useXraySampler = true;
 }
 
-import { diag, DiagConsoleLogger, DiagLogger, metrics, trace } from '@opentelemetry/api';
+import { diag, DiagConsoleLogger, DiagLogger, trace } from '@opentelemetry/api';
 import { logs } from '@opentelemetry/api-logs';
 import { getNodeAutoInstrumentations, InstrumentationConfigMap } from '@opentelemetry/auto-instrumentations-node';
 import { getStringFromEnv, diagLogLevelFromString } from '@opentelemetry/core';
@@ -319,7 +319,14 @@ try {
   diag.info('Setting TraceProvider for instrumentations at the end of initialization');
   for (const instrumentation of instrumentations) {
     instrumentation.setTracerProvider(trace.getTracerProvider());
-    instrumentation.setMeterProvider(metrics.getMeterProvider());
+    // The meter provider is deliberately not set here. `NodeSDK.start()` already binds it to every
+    // instrumentation in this same list as its workaround for
+    // https://github.com/open-telemetry/opentelemetry-js/issues/3609, and binding it a second time
+    // re-runs `_updateMetricInstruments()`, which registers a duplicate observable callback on
+    // instruments that are never unregistered. For stateful collectors that is not idempotent:
+    // instrumentation-runtime-node's `nodejs.eventloop.utilization` always reported 1, because the
+    // second callback measured a zero-length window right after the first one consumed the interval.
+    // See https://github.com/aws-observability/aws-otel-js-instrumentation/issues/605.
     if (instrumentation.setLoggerProvider) {
       instrumentation.setLoggerProvider(logs.getLoggerProvider());
     }

@@ -42,14 +42,18 @@ class SdkCurrentSpanContext implements Context {
     return this._current().getValue(key);
   }
 
+  // Layering a value keeps the context dynamic. The model wrapper adds the ModelRequest before the SDK
+  // starts the streamed response span inside its generator, so a snapshot would pin the stream's HTTP
+  // calls to the agent span. A span set on top (trace.setSpan) still takes over, as it is applied last.
   setValue(key: symbol, value: unknown): Context {
-    return this._current().setValue(key, value);
+    return new SdkCurrentSpanContext(this._base.setValue(key, value), () => this._resolve()?.setValue(key, value));
   }
 
   deleteValue(key: symbol): Context {
-    return this._current().deleteValue(key);
+    return new SdkCurrentSpanContext(this._base.deleteValue(key), () => this._resolve()?.deleteValue(key));
   }
 }
+
 const MODEL_METHODS = ['getResponse', 'getStreamedResponse'];
 
 export class OpenAIAgentsInstrumentation extends InstrumentationBase<OpenAIAgentsInstrumentationConfig> {

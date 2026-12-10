@@ -13,6 +13,11 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- fix(openai-agents): keep each agent run in a single trace. Every run now starts with an `invoke_workflow` span
+  that its agent, model and tool spans nest under, so agents reached through a handoff no longer start a new trace
+  when no other span is active. HTTP calls made while reading a streamed model response are now parented to their
+  `chat` span instead of starting separate traces
+  ([#601](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/601))
 - fix: stop re-binding the meter provider to the instrumentations after `NodeSDK.start()` has already bound it. The
   duplicate binding registered a second observable callback on every instrument, which made
   `@opentelemetry/instrumentation-runtime-node` report `nodejs.eventloop.utilization` as 1 on every export, even from a

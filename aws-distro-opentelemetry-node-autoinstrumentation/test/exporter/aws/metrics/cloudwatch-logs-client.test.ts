@@ -592,6 +592,135 @@ describe('TestCloudWatchLogsClient', () => {
     await expect(logClient.sendLogEvent(logEvent)).rejects.toThrow('Test error');
   });
 
+  // Regression tests for https://github.com/aws-observability/aws-otel-js-instrumentation/issues/610
+  //
+  // sendLogEvent() used to leave `this.eventBatch` pointing at the batch it was
+  // sending for the whole PutLogEvents call. Anything that ran during that
+  // await could observe the batch mid-send, which both duplicated and lost
+  // events. These tests pin the three ways that was reachable.
+  describe('ConcurrentBatchHandling', () => {
+    // Pads a message out to `pad` bytes so batch byte limits can be driven
+    // precisely, while keeping a recoverable tag at the front.
+    const evt = (tag: string, pad: number = 0) => ({
+      message: `${tag}:${'x'.repeat(pad)}`,
+      timestamp: Date.now(),
+    });
+    const tagOf = (message: string) => message.split(':')[0];
+
+    // Stubs putLogEvents so the first call can be held open, modelling a slow
+    // PutLogEvents. Returns the tags that actually reached CloudWatch Logs.
+    const stubPutLogEvents = () => {
+      const sentTags: string[] = [];
+      let release: () => void = () => undefined;
+      const firstCallHeld = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      let calls = 0;
+
+      sinon.stub(logClient['logsClient'], 'putLogEvents').callsFake(async (input: any) => {
+        // The AWS SDK serializes the request body before awaiting the round
+        // trip, so capture the payload now rather than after the await.
+        const payload = input.logEvents.map((event: Required<LogEvent>) => tagOf(event.message));
+        calls += 1;
+        if (calls === 1) {
+          await firstCallHeld;
+        }
+        sentTags.push(...payload);
+        return {};
+      });
+
+      return { sentTags, release: () => release() };
+    };
+
+    const expectSentExactlyOnce = (sentTags: string[], recorded: string[]) => {
+      const duplicated = sentTags.filter((tag, index) => sentTags.indexOf(tag) !== index);
+      const lost = recorded.filter(tag => !sentTags.includes(tag));
+
+      expect(duplicated).toEqual([]);
+      expect(lost).toEqual([]);
+      expect(sentTags.slice().sort()).toEqual(recorded.slice().sort());
+    };
+
+    it('TestBatchFlushedDuringSendIsNotSentTwice', async () => {
+      /* A forceFlush() landing while a periodic export's PutLogEvents is in
+         flight must not send that same batch again. */
+      const { sentTags, release } = stubPutLogEvents();
+
+      await logClient.sendLogEvent(evt('one'));
+
+      // Age the batch past the flush interval so the next event sends it.
+      logClient['eventBatch']!.createdTimestampMs = Date.now() - CloudWatchLogsClient.BATCH_FLUSH_INTERVAL;
+
+      // Starts sending ['one']; the stub holds that call open.
+      const periodicExport = logClient.sendLogEvent(evt('two'));
+
+      // The dangerous window: forceFlush() -> flushPendingEvents() while the
+      // batch above is still being sent.
+      await logClient.flushPendingEvents();
+
+      release();
+      await periodicExport;
+      await logClient.flushPendingEvents();
+
+      expectSentExactlyOnce(sentTags, ['one', 'two']);
+    });
+
+    it('TestConcurrentSendLogEventDoesNotSendBatchTwice', async () => {
+      /* Two overlapping exports both reaching sendLogEvent must not each send
+         the same batch. No forceFlush() is involved. */
+      const { sentTags, release } = stubPutLogEvents();
+
+      await logClient.sendLogEvent(evt('one'));
+      logClient['eventBatch']!.createdTimestampMs = Date.now() - CloudWatchLogsClient.BATCH_FLUSH_INTERVAL;
+
+      // Both see the aged batch; only the first may send it.
+      const first = logClient.sendLogEvent(evt('two'));
+      const second = logClient.sendLogEvent(evt('three'));
+
+      release();
+      await Promise.all([first, second]);
+      await logClient.flushPendingEvents();
+
+      expectSentExactlyOnce(sentTags, ['one', 'two', 'three']);
+    });
+
+    it('TestEventBufferedDuringSendIsNotLost', async () => {
+      /* An event buffered while a batch is being sent must not be added to that
+         batch: sendLogBatch() hands putLogEvents a reference to
+         batch.logEvents, so the event would either land in a payload that is
+         already being serialized or be dropped with the discarded batch.
+
+         This exercises the byte-limit branch rather than the age branch -- the
+         batch stays young and near 1MB, so the large event trips
+         eventBatchExceedsLimit() while the concurrent small one does not. */
+      const { sentTags, release } = stubPutLogEvents();
+      const recorded: string[] = [];
+
+      // Fill the batch to ~900KB without tripping any limit.
+      for (let i = 0; i < 9; i++) {
+        const tag = `fill${i}`;
+        recorded.push(tag);
+        await logClient.sendLogEvent(evt(tag, 100_000));
+      }
+      sinon.assert.notCalled(logClient['logsClient'].putLogEvents as sinon.SinonStub);
+
+      // Trips the 1MB payload limit, so the 9 buffered events start sending.
+      recorded.push('big');
+      const bigEvent = logClient.sendLogEvent(evt('big', 200_000));
+
+      // Still fits, and the batch is young, so this buffers rather than sends.
+      // It must land in a fresh batch, not the one in flight.
+      recorded.push('small');
+      await logClient.sendLogEvent(evt('small', 10_000));
+
+      release();
+      await bigEvent;
+      await logClient.flushPendingEvents();
+
+      expectSentExactlyOnce(sentTags, recorded);
+    });
+  });
+
   it('TestFlushPendingEventsNoBatch', async () => {
     /* Test flush pending events when no batch exists. */
     // Ensure no batch exists

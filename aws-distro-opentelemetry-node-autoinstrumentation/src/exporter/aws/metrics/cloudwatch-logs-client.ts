@@ -340,21 +340,34 @@ export class CloudWatchLogsClient {
         this.eventBatch = this.createEventBatch();
       }
 
-      // Check if we need to send the current batch and create a new one
-      let currentBatch = this.eventBatch;
+      // Check if we need to send the current batch and create a new one.
+      //
+      // The batch is swapped out *before* its send is awaited, and never after.
+      // Leaving `this.eventBatch` pointing at the batch being sent would let
+      // anything that runs during the await observe it, which both duplicates
+      // and loses events:
+      //   - flushPendingEvents() would find that batch non-empty and send it a
+      //     second time, so a forceFlush() during a periodic export reports a
+      //     datapoint twice;
+      //   - a concurrent sendLogEvent() that does not itself exceed a limit
+      //     would addEvent() onto it, and since sendLogBatch() hands
+      //     putLogEvents a reference to batch.logEvents, that event either
+      //     lands in a payload that is already being serialized or is dropped
+      //     with the batch -- a silently lost datapoint.
       if (
-        this.eventBatchExceedsLimit(currentBatch, eventSize) ||
-        !this.isBatchActive(currentBatch, logEvent.timestamp)
+        this.eventBatchExceedsLimit(this.eventBatch, eventSize) ||
+        !this.isBatchActive(this.eventBatch, logEvent.timestamp)
       ) {
-        // Send the current batch
-        await this.sendLogBatch(currentBatch);
-        // Create a new batch
+        const batchToSend = this.eventBatch;
         this.eventBatch = this.createEventBatch();
-        currentBatch = this.eventBatch;
+        await this.sendLogBatch(batchToSend);
       }
 
-      // Add the log event to the batch
-      currentBatch.addEvent(logEvent, eventSize);
+      // Add the log event to whichever batch is current now. `this.eventBatch`
+      // is deliberately re-read rather than cached across the await above: a
+      // concurrent flushPendingEvents() may have swapped it again, and adding
+      // to a stale reference would orphan this event.
+      this.eventBatch.addEvent(logEvent, eventSize);
     } catch (e) {
       diag.error(`Failed to process log event: ${e}`);
       throw e;

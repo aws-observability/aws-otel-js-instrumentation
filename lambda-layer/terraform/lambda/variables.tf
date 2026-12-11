@@ -30,6 +30,6 @@ variable "architecture" {
 
 variable "lambda_role_arn" {
   type        = string
-  description = "ARN of an existing IAM role to use as the Lambda execution role. If empty, a new role is created."
+  description = "ARN of an existing IAM role to use as the Lambda execution role. If empty, a new role is created. A supplied role is used as-is (no policies are attached), so it must trust lambda.amazonaws.com and grant s3:ListAllMyBuckets plus the AWS managed policies AWSLambdaBasicExecutionRole and CloudWatchLambdaApplicationSignalsExecutionRolePolicy."
   default     = ""
 }

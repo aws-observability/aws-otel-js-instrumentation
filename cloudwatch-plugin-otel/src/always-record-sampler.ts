@@ -3,6 +3,7 @@
 
 import { Context, Link, SpanAttributes, SpanKind, diag } from '@opentelemetry/api';
 import { Sampler, SamplingDecision, SamplingResult } from '@opentelemetry/sdk-trace-base';
+import { RECORD_FORCING_SAMPLER_KEY } from './internal/host-wiring';
 
 /**
  * Wraps the configured sampler and turns NOT_RECORD (DROP) decisions into RECORD (RECORD_ONLY).
@@ -16,6 +17,8 @@ import { Sampler, SamplingDecision, SamplingResult } from '@opentelemetry/sdk-tr
  * identical either way.
  */
 export class AlwaysRecordSampler implements Sampler {
+  // Brand recognized by isRecordForcingSampler(), across package copies and after minification.
+  readonly [RECORD_FORCING_SAMPLER_KEY]: true = true;
   private readonly rootSampler: Sampler;
 
   static create(rootSampler: Sampler): AlwaysRecordSampler {

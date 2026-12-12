@@ -48,6 +48,12 @@ if [ "$DISTRO" = "aws-aws-distro-opentelemetry-node-autoinstrumentation-*.tgz" ]
  echo "Could not find aws_opentelemetry_distro tgz file in dist dir."
  exit 1
 fi
+# The CloudWatch plugin for OpenTelemetry, packed from this repository (cloudwatch-plugin-otel: npm pack)
+PLUGIN=(aws-cloudwatch-plugin-otel-*.tgz)
+if [ "$PLUGIN" = "aws-cloudwatch-plugin-otel-*.tgz" ]; then
+ echo "Could not find the aws-cloudwatch-plugin-otel tgz file in dist dir."
+ exit 1
+fi
 
 # Create application images
 cd ..
@@ -58,7 +64,7 @@ if [ -n "$TARGET_APP" ]; then
     echo "Unknown application: ${TARGET_APP}"
     exit 1
   fi
-  docker build . --progress=plain --no-cache -t aws-application-signals-tests-${TARGET_APP}-app -f ${dir}/Dockerfile --build-arg="DISTRO=${DISTRO}"
+  docker build . --progress=plain --no-cache -t aws-application-signals-tests-${TARGET_APP}-app -f ${dir}/Dockerfile --build-arg="DISTRO=${DISTRO}" --build-arg="PLUGIN=${PLUGIN}"
   if [ $? = 1 ]; then
     echo "Docker build for ${TARGET_APP} application failed"
     exit 1
@@ -68,7 +74,7 @@ else
   for dir in contract-tests/images/applications/*
   do
     application="${dir##*/}"
-    docker build . --progress=plain --no-cache -t aws-application-signals-tests-${application}-app -f ${dir}/Dockerfile --build-arg="DISTRO=${DISTRO}"
+    docker build . --progress=plain --no-cache -t aws-application-signals-tests-${application}-app -f ${dir}/Dockerfile --build-arg="DISTRO=${DISTRO}" --build-arg="PLUGIN=${PLUGIN}"
     if [ $? = 1 ]; then
       echo "Docker build for ${application} application failed"
       exit 1

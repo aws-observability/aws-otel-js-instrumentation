@@ -10,6 +10,7 @@ tests:
       - misc/service_name_in_env_var_test.py
       - misc/service_name_in_resource_attributes_test.py
       - misc/unknown_service_name_test.py
+      - misc/apm_mode_test.py
   - name: aws-sdk
     paths:
       - aws-sdk

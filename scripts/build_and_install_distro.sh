@@ -21,6 +21,13 @@ cd aws-distro-opentelemetry-node-autoinstrumentation
 npm pack
 cd ..
 
+# ADOT depends on the CloudWatch plugin for OpenTelemetry; the images install this repository's copy.
+cd cloudwatch-plugin-otel
+npm pack
+cd ..
+
 mkdir -p dist
+rm -f dist/aws-aws-distro-opentelemetry-node-autoinstrumentation-*.tgz dist/aws-cloudwatch-plugin-otel-*.tgz
 mv aws-distro-opentelemetry-node-autoinstrumentation/aws-aws-distro-opentelemetry-node-autoinstrumentation-*.tgz dist/
+mv cloudwatch-plugin-otel/aws-cloudwatch-plugin-otel-*.tgz dist/
 

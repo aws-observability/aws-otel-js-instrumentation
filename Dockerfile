@@ -5,6 +5,11 @@ FROM public.ecr.aws/docker/library/node:20 AS build
 WORKDIR /adot-js-build
 COPY . .
 RUN npm install
+# Pack the CloudWatch plugin for OpenTelemetry from this repository: ADOT depends on it, and the image
+# must carry this repository's version rather than one resolved from the npm registry.
+WORKDIR /adot-js-build/cloudwatch-plugin-otel
+RUN npm run compile
+RUN npm pack
 WORKDIR /adot-js-build/aws-distro-opentelemetry-node-autoinstrumentation
 RUN npm run compile
 RUN npm pack
@@ -14,7 +19,8 @@ WORKDIR /operator-build
 COPY docker-utils/ .
 COPY aws-distro-opentelemetry-node-autoinstrumentation/tsconfig.json ./tsconfig.json
 RUN cp /adot-js-build/aws-distro-opentelemetry-node-autoinstrumentation/aws-aws-distro-opentelemetry-node-autoinstrumentation-*.tgz ./
-RUN npm install aws-aws-distro-opentelemetry-node-autoinstrumentation-$(node -p -e "require('/adot-js-build/aws-distro-opentelemetry-node-autoinstrumentation/package.json').version").tgz
+RUN cp /adot-js-build/cloudwatch-plugin-otel/aws-cloudwatch-plugin-otel-*.tgz ./
+RUN npm install aws-cloudwatch-plugin-otel-$(node -p -e "require('/adot-js-build/cloudwatch-plugin-otel/package.json').version").tgz aws-aws-distro-opentelemetry-node-autoinstrumentation-$(node -p -e "require('/adot-js-build/aws-distro-opentelemetry-node-autoinstrumentation/package.json').version").tgz
 RUN npm install
 
 # Stage 2: Build the cp-utility binary

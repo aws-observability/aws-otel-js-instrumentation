@@ -13,6 +13,11 @@
  * shape is recognized, or the post-start self-check shows the extension is inert, it warns loudly
  * and leaves telemetry running with upstream behavior rather than silently mis-wiring.
  *
+ * HOST DISTRIBUTIONS: a distribution that bundles this package (e.g. ADOT JavaScript) registers the
+ * span processor itself and calls disableAutoConfiguration() before constructing its NodeSDK. The
+ * patched NodeSDK then behaves exactly like the original one, so loading this hook as well yields one
+ * processor and one sampler wrap.
+ *
  * LOAD SAFETY: this module is loaded via --require, often process-wide through NODE_OPTIONS, so it
  * must never crash a host that lacks OpenTelemetry. Everything that touches an OpenTelemetry
  * package — including our own modules that import one at load time — is required LAZILY inside
@@ -20,6 +25,12 @@
  * dependency-free modules may be imported statically here.
  */
 import { normalizeSpanProcessors, TRACE_EXPORT_DISABLED_MESSAGE } from './internal/normalize-span-processors';
+import {
+  HOST_AWARE_REGISTER_KEY,
+  HOST_MANAGED_MESSAGE,
+  isAutoConfigurationDisabled,
+  isRecordForcingSampler,
+} from './internal/host-wiring';
 
 function safeVersion(pkgPath: string): string {
   try {
@@ -134,15 +145,30 @@ function patch(): void {
   }
 
   class SpanMetricsNodeSDK extends OriginalNodeSDK {
+    // Tells a host distribution that this register honors its claim on the wiring.
+    static readonly [HOST_AWARE_REGISTER_KEY]: true = true;
+
     constructor(config: Record<string, any> = {}) {
+      // A host distribution (e.g. ADOT JavaScript) that bundles this package registers the span
+      // processor itself and claims the wiring before it constructs the SDK. Stand down entirely,
+      // so there is exactly one processor and one sampler wrap.
+      const hostManaged = isAutoConfigurationDisabled();
+      if (hostManaged) {
+        diag.info(`[span-metrics] ${HOST_MANAGED_MESSAGE}`);
+        super(config);
+        (this as Record<string, any>)._spanMetricsHostManaged = true;
+        return;
+      }
+
       // Wrap the sampler before super() so the wrapped one is what the SDK builds with. Programmatic
       // users pass config.sampler; zero-code register users configure it via OTEL_TRACES_SAMPLER
       // (+_ARG). Resolve the env sampler when neither is set, falling back to the SDK's own default
       // (ParentBased(AlwaysOn)) so record-forcing applies in all cases — never leaving spans
-      // un-forced (which would undercount metrics).
+      // un-forced (which would undercount metrics). A sampler that already records every span (for
+      // example a host's own record-forcing sampler) is kept as is.
       try {
         const base = config.sampler ?? resolveEnvSamplerOrDefault();
-        config.sampler = AlwaysRecordSampler.create(base);
+        config.sampler = isRecordForcingSampler(base) ? base : AlwaysRecordSampler.create(base);
       } catch (e) {
         diag.error('[span-metrics] failed to wrap sampler; continuing without record-forcing', e);
       }
@@ -172,6 +198,10 @@ function patch(): void {
     }
 
     start(): void {
+      if ((this as Record<string, any>)._spanMetricsHostManaged === true) {
+        super.start();
+        return;
+      }
       // Aborted = the extension deliberately gave itself up before start (trace export disabled, or
       // env processors unresolvable). Every abort path has already emitted its own warning, so the
       // post-start self-verify below must stay silent: its introspection defaults would otherwise

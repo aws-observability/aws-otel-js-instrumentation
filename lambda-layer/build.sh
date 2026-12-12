@@ -21,6 +21,14 @@ cd aws-distro-opentelemetry-node-autoinstrumentation || exit
 rm aws-aws-distro-opentelemetry-node-autoinstrumentation-*.tgz
 npm pack || exit
 
+# Build the CloudWatch plugin tar file. ADOT depends on it, and the layer must carry this repository's
+# version rather than one resolved from the npm registry. A fixed file name keeps the layer's
+# package.json independent of the plugin version.
+cd ../cloudwatch-plugin-otel || exit
+rm -f aws-cloudwatch-plugin-otel*.tgz
+npm pack || exit
+mv aws-cloudwatch-plugin-otel-*.tgz aws-cloudwatch-plugin-otel.tgz || exit
+
 # Install Lambda Layer Build Tool
 cd ${SOURCEDIR}/packages || exit
 rm -rf build

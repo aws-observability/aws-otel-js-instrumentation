@@ -105,6 +105,13 @@ export OTEL_TRACES_SAMPLER=xray
 export OTEL_TRACES_SAMPLER_ARG=endpoint=http://localhost:2000,polling_interval=300
 ```
 
+### Span metrics (`CLOUDWATCH_APM_MODE`)
+
+With Application Signals enabled, `CLOUDWATCH_APM_MODE` selects the request metrics: `v1` (default) emits the
+Application Signals metrics, `dual` adds the OpenTelemetry span metrics (`traces.span.metrics.*`) of the bundled
+CloudWatch plugin for OpenTelemetry through the OTLP metrics exporter, and `v2` emits only the span metrics. See
+[Application Signals and OpenTelemetry span metrics](https://github.com/aws-observability/aws-otel-js-instrumentation/blob/main/docs/application-signals-span-metrics.md).
+
 ### General Recommendations
 
 | Environment Variable | Description | Example |

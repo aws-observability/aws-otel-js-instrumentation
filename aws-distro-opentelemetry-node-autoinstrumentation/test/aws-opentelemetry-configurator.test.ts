@@ -173,6 +173,10 @@ describe('AwsOpenTelemetryConfiguratorTest', () => {
 
   describe('Propagator Extraction', () => {
     const envVarsToRestore: NodeJS.ProcessEnv = {};
+    // Tracer providers these tests start, shut down after each test. The tests need no span exporter:
+    // with the default one, the batch span processors would keep exporting to the default local OTLP
+    // endpoint while later test files run.
+    const tracerProviders: NodeTracerProvider[] = [];
     beforeEach(() => {
       for (const [key, value] of Object.entries(process.env)) {
         if (key.startsWith('OTEL_')) {
@@ -180,9 +184,12 @@ describe('AwsOpenTelemetryConfiguratorTest', () => {
           delete process.env[key];
         }
       }
+      process.env.OTEL_TRACES_EXPORTER = 'none';
     });
 
-    afterEach(() => {
+    afterEach(async () => {
+      await Promise.all(tracerProviders.splice(0).map(tracerProvider => tracerProvider.shutdown()));
+      delete process.env.OTEL_TRACES_EXPORTER;
       // Clean-up
       for (const [key, value] of Object.entries(envVarsToRestore)) {
         process.env[key] = value;
@@ -209,6 +216,7 @@ describe('AwsOpenTelemetryConfiguratorTest', () => {
       const customAwsOtelConfiguration = customAwsOtelConfigurator.configure();
 
       const tracerProvider: NodeTracerProvider = new NodeTracerProvider(customAwsOtelConfiguration);
+      tracerProviders.push(tracerProvider);
       const tracer: Tracer = tracerProvider.getTracer('test');
 
       const contextAfterExtraction = customAwsOtelConfiguration.textMapPropagator?.extract(
@@ -255,6 +263,7 @@ describe('AwsOpenTelemetryConfiguratorTest', () => {
       const customAwsOtelConfiguration = customAwsOtelConfigurator.configure();
 
       const tracerProvider: NodeTracerProvider = new NodeTracerProvider(customAwsOtelConfiguration);
+      tracerProviders.push(tracerProvider);
       const tracer: Tracer = tracerProvider.getTracer('test');
 
       const contextAfterExtraction = customAwsOtelConfiguration.textMapPropagator?.extract(
@@ -288,6 +297,7 @@ describe('AwsOpenTelemetryConfiguratorTest', () => {
       const customAwsOtelConfiguration = customAwsOtelConfigurator.configure();
 
       const tracerProvider: NodeTracerProvider = new NodeTracerProvider(customAwsOtelConfiguration);
+      tracerProviders.push(tracerProvider);
       const tracer: Tracer = tracerProvider.getTracer('test');
 
       const carrier: Record<string, string> = {
@@ -428,6 +438,9 @@ describe('AwsOpenTelemetryConfiguratorTest', () => {
     };
 
     let sampler = customBuildSamplerFromEnv(emptyResource());
+    // Stop the pollers, which would otherwise keep sending requests during later tests.
+    clearInterval((sampler as any)._root._root.rulePoller);
+    clearInterval((sampler as any)._root._root.targetPoller);
 
     expect(sampler).toBeInstanceOf(AwsXRayRemoteSampler);
     expect((sampler as any)._root._root.awsProxyEndpoint).toEqual('http://lo=cal=host=:2000');
@@ -442,6 +455,8 @@ describe('AwsOpenTelemetryConfiguratorTest', () => {
     process.env.OTEL_TRACES_SAMPLER_ARG = 'abc,polling_interval=550,123';
 
     sampler = customBuildSamplerFromEnv(emptyResource());
+    clearInterval((sampler as any)._root._root.rulePoller);
+    clearInterval((sampler as any)._root._root.targetPoller);
 
     expect(sampler).toBeInstanceOf(AwsXRayRemoteSampler);
     expect((sampler as any)._root._root.awsProxyEndpoint).toEqual('http://localhost:2000');
@@ -454,6 +469,9 @@ describe('AwsOpenTelemetryConfiguratorTest', () => {
     );
 
     (AwsXraySamplingClient.prototype as any).makeSamplingRequest = tmp;
+    // Later tests construct configurators; do not hand them an X-Ray sampler.
+    delete process.env.OTEL_TRACES_SAMPLER;
+    delete process.env.OTEL_TRACES_SAMPLER_ARG;
   });
 
   it('IsApplicationSignalsEnabledTest', () => {
@@ -595,6 +613,7 @@ describe('AwsOpenTelemetryConfiguratorTest', () => {
     const previousTracesEndpoint = process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT;
     const previousBaseEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
     let processors: SpanProcessor[] = [];
+    let sampler: unknown;
 
     try {
       process.env.AGENT_OBSERVABILITY_ENABLED = 'true';
@@ -604,12 +623,19 @@ describe('AwsOpenTelemetryConfiguratorTest', () => {
 
       const config = new AwsOpentelemetryConfigurator([]).configure();
       processors = config.spanProcessors ?? [];
+      sampler = config.sampler;
 
       expect(processors[0]).toBeInstanceOf(GenAINestedClientSpanProcessor);
       expect(processors[1]).toBeInstanceOf(AttributeRedactingSpanProcessor);
       expect(processors[2]).toBeInstanceOf(BatchSpanProcessor);
     } finally {
       await Promise.all(processors.map(processor => processor.shutdown()));
+      // Defensive: if an X-Ray sampler was configured (OTEL_TRACES_SAMPLER=xray left set by another
+      // test), stop its pollers, which would otherwise keep sending requests during later tests.
+      if (sampler instanceof AwsXRayRemoteSampler) {
+        clearInterval((sampler as any)._root._root.rulePoller);
+        clearInterval((sampler as any)._root._root.targetPoller);
+      }
       restoreEnv('AGENT_OBSERVABILITY_ENABLED', previousAgentObservability);
       restoreEnv('OTEL_TRACES_EXPORTER', previousTracesExporter);
       restoreEnv('OTEL_EXPORTER_OTLP_TRACES_ENDPOINT', previousTracesEndpoint);
@@ -1070,6 +1096,9 @@ describe('AwsOpenTelemetryConfiguratorTest', () => {
     process.env.OTEL_TRACES_SAMPLER = 'xray';
     config = new AwsOpentelemetryConfigurator([]).configure();
     expect(config.sampler).toBeInstanceOf(AwsXRayRemoteSampler);
+    // Stop the pollers, which would otherwise keep sending requests during later tests.
+    clearInterval((config.sampler as any)._root._root.rulePoller);
+    clearInterval((config.sampler as any)._root._root.targetPoller);
 
     // Invalid sampler cases
     process.env.OTEL_TRACES_SAMPLER = 'invalid_sampler';

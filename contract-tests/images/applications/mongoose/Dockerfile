@@ -5,15 +5,17 @@ FROM node:20-alpine
 # Set the working directory inside the container
 WORKDIR /mongoose
 
-# Copy the relevant files
-COPY ./dist/$DISTRO /mongoose
-COPY ./contract-tests/images/applications/mongoose /mongoose
-
-
+# The ADOT tarball and the CloudWatch plugin for OpenTelemetry tarball (ADOT depends on it), both
+# packed from this repository into dist/
 ARG DISTRO
+ARG PLUGIN
+
+# Copy the relevant files
+COPY ./dist/${DISTRO} ./dist/${PLUGIN} /mongoose/
+COPY ./contract-tests/images/applications/mongoose /mongoose
 # Install dependencies
 RUN npm install
-RUN npm install ./${DISTRO}
+RUN npm install ./${PLUGIN} ./${DISTRO}
 
 # Expose the port the app runs on
 EXPOSE 8080

@@ -28,6 +28,8 @@ import { Instrumentation } from '@opentelemetry/instrumentation';
 import { Resource } from '@opentelemetry/resources';
 import * as opentelemetry from '@opentelemetry/sdk-node';
 import { AwsOpentelemetryConfigurator } from './aws-opentelemetry-configurator';
+import { applyApmModeDefaults } from './cloudwatch-apm-mode';
+import { bindCloudWatchSpanMetrics } from './cloudwatch-span-metrics-wiring';
 import {
   LangChainInstrumentation,
   INSTRUMENTATION_SHORT_NAME as LANGCHAIN_SHORT_NAME,
@@ -124,6 +126,8 @@ export function resolveServiceEventsBootstrap(env: NodeJS.ProcessEnv): ServiceEv
 }
 
 export function setAwsDefaultEnvironmentVariables() {
+  // The customer's own value, before ADOT's default below: CLOUDWATCH_APM_MODE defaults depend on it.
+  const customerOtlpProtocol = process.env.OTEL_EXPORTER_OTLP_PROTOCOL;
   if (!process.env.OTEL_EXPORTER_OTLP_PROTOCOL) {
     process.env.OTEL_EXPORTER_OTLP_PROTOCOL = 'http/protobuf';
   }
@@ -217,6 +221,10 @@ export function setAwsDefaultEnvironmentVariables() {
       );
     }
   }
+
+  // CLOUDWATCH_APM_MODE (Application Signals only): logs the mode and, for dual and v2, defaults the
+  // OTLP metrics export (and the v2 traces endpoint) wherever the customer left them unset.
+  applyApmModeDefaults(process.env, customerOtlpProtocol);
 }
 setAwsDefaultEnvironmentVariables();
 
@@ -315,6 +323,10 @@ const sdk: opentelemetry.NodeSDK = new opentelemetry.NodeSDK(configuration);
 // we wish to make contributions to upstream to improve customizability of the Node auto-instrumentation.
 try {
   sdk.start();
+
+  // CLOUDWATCH_APM_MODE dual/v2: bind the bundled CloudWatch plugin to the MeterProvider the SDK just
+  // registered. No-op in v1.
+  bindCloudWatchSpanMetrics();
 
   diag.info('Setting TraceProvider for instrumentations at the end of initialization');
   for (const instrumentation of instrumentations) {

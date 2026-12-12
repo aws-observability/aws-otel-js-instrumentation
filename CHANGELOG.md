@@ -13,6 +13,16 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- feat: bundle the CloudWatch plugin for OpenTelemetry (`@aws/cloudwatch-plugin-otel`) and select the Application
+  Signals request metrics with `CLOUDWATCH_APM_MODE`: `v1` (default, unchanged), `dual` (Application Signals metrics
+  plus the OpenTelemetry span metrics `traces.span.metrics.*`, exported by the OTLP metrics exporter, by default to
+  `http://localhost:4318/v1/metrics`) or `v2` (span metrics only, no Application Signals metrics exporter; traces
+  default to `http://localhost:4318/v1/traces`). ADOT registers the plugin's span processor itself, and a standalone
+  copy of the plugin loaded with `--require @aws/cloudwatch-plugin-otel/register` stands down, so spans are metered
+  once. An explicit `OTEL_METRICS_EXPORTER=none` keeps span metrics off with a warning. The mode is ignored without
+  Application Signals and on AWS Lambda. ADOT no longer wraps a sampler that already records every span. See
+  `docs/application-signals-span-metrics.md`
+  ([#615](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/615))
 - fix(emf): stop the CloudWatch EMF exporter sending a log batch twice, and losing events buffered while a batch is
   being sent. `CloudWatchLogsClient.sendLogEvent` left `this.eventBatch` pointing at the batch it was sending for the
   whole `PutLogEvents` call, so a `forceFlush()` in that window sent the same batch again and over-counted the

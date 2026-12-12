@@ -4,15 +4,17 @@ FROM node:20-alpine
 # Set the working directory inside the container
 WORKDIR /mysql2
 
-# Copy the relevant files
-COPY ./dist/$DISTRO /mysql2
-COPY ./contract-tests/images/applications/mysql2 /mysql2
-
-
+# The ADOT tarball and the CloudWatch plugin for OpenTelemetry tarball (ADOT depends on it), both
+# packed from this repository into dist/
 ARG DISTRO
+ARG PLUGIN
+
+# Copy the relevant files
+COPY ./dist/${DISTRO} ./dist/${PLUGIN} /mysql2/
+COPY ./contract-tests/images/applications/mysql2 /mysql2
 # Install dependencies
 RUN npm install
-RUN npm install ./${DISTRO}
+RUN npm install ./${PLUGIN} ./${DISTRO}
 
 # Expose the port the app runs on
 EXPOSE 8080

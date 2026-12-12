@@ -592,6 +592,198 @@ describe('TestCloudWatchLogsClient', () => {
     await expect(logClient.sendLogEvent(logEvent)).rejects.toThrow('Test error');
   });
 
+  // Regression tests for https://github.com/aws-observability/aws-otel-js-instrumentation/issues/610
+  //
+  // sendLogEvent() used to leave `this.eventBatch` pointing at the batch it was
+  // sending for the whole PutLogEvents call. Anything that ran during that
+  // await could observe the batch mid-send, which both duplicated and lost
+  // events. These tests pin the ways that was reachable, and that the limit
+  // check, the batch swap and the add stay in one synchronous step.
+  describe('ConcurrentBatchHandling', () => {
+    // Pads a message out to `pad` bytes so batch byte limits can be driven
+    // precisely, while keeping a recoverable tag at the front.
+    const evt = (tag: string, pad: number = 0) => ({
+      message: `${tag}:${'x'.repeat(pad)}`,
+      timestamp: Date.now(),
+    });
+    const tagOf = (message: string) => message.split(':')[0];
+
+    // Stubs putLogEvents so the first call can be held open, modelling a slow
+    // PutLogEvents. Returns the tags that actually reached CloudWatch Logs.
+    //
+    // The stub rejects an over-limit payload the way CloudWatch Logs does --
+    // the whole request fails, taking every event in it -- so a batch built
+    // past the 1MB limit shows up as lost datapoints rather than passing
+    // silently.
+    const stubPutLogEvents = () => {
+      const sentTags: string[] = [];
+      const rejectedPayloadBytes: number[] = [];
+      let release: () => void = () => undefined;
+      const firstCallHeld = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      let calls = 0;
+
+      sinon.stub(logClient['logsClient'], 'putLogEvents').callsFake(async (input: any) => {
+        // The AWS SDK serializes the request body before awaiting the round
+        // trip, so capture the payload now rather than after the await.
+        const events: Required<LogEvent>[] = input.logEvents;
+        const payload = events.map(event => tagOf(event.message));
+        const payloadBytes = events.reduce(
+          (total, event) => total + event.message.length + CloudWatchLogsClient.CW_PER_EVENT_HEADER_BYTES,
+          0
+        );
+
+        calls += 1;
+        if (calls === 1) {
+          await firstCallHeld;
+        }
+
+        if (payloadBytes > CloudWatchLogsClient.CW_MAX_REQUEST_PAYLOAD_BYTES) {
+          rejectedPayloadBytes.push(payloadBytes);
+          const error = new Error(
+            `InvalidParameterException: payload of ${payloadBytes} bytes exceeds ` +
+              `${CloudWatchLogsClient.CW_MAX_REQUEST_PAYLOAD_BYTES}`
+          );
+          error.name = 'InvalidParameterException';
+          throw error;
+        }
+
+        sentTags.push(...payload);
+        return {};
+      });
+
+      return { sentTags, rejectedPayloadBytes, release: () => release() };
+    };
+
+    const expectSentExactlyOnce = (sentTags: string[], recorded: string[]) => {
+      const duplicated = sentTags.filter((tag, index) => sentTags.indexOf(tag) !== index);
+      const lost = recorded.filter(tag => !sentTags.includes(tag));
+
+      expect(duplicated).toEqual([]);
+      expect(lost).toEqual([]);
+      expect(sentTags.slice().sort()).toEqual(recorded.slice().sort());
+    };
+
+    it('TestBatchFlushedDuringSendIsNotSentTwice', async () => {
+      /* A forceFlush() landing while a periodic export's PutLogEvents is in
+         flight must not send that same batch again. */
+      const { sentTags, release } = stubPutLogEvents();
+
+      await logClient.sendLogEvent(evt('one'));
+
+      // Age the batch past the flush interval so the next event sends it.
+      logClient['eventBatch']!.createdTimestampMs = Date.now() - CloudWatchLogsClient.BATCH_FLUSH_INTERVAL;
+
+      // Starts sending ['one']; the stub holds that call open.
+      const periodicExport = logClient.sendLogEvent(evt('two'));
+
+      // The dangerous window: forceFlush() -> flushPendingEvents() while the
+      // batch above is still being sent.
+      await logClient.flushPendingEvents();
+
+      release();
+      await periodicExport;
+      await logClient.flushPendingEvents();
+
+      expectSentExactlyOnce(sentTags, ['one', 'two']);
+    });
+
+    it('TestConcurrentSendLogEventDoesNotSendBatchTwice', async () => {
+      /* Two overlapping exports both reaching sendLogEvent must not each send
+         the same batch. No forceFlush() is involved. */
+      const { sentTags, release } = stubPutLogEvents();
+
+      await logClient.sendLogEvent(evt('one'));
+      logClient['eventBatch']!.createdTimestampMs = Date.now() - CloudWatchLogsClient.BATCH_FLUSH_INTERVAL;
+
+      // Both see the aged batch; only the first may send it.
+      const first = logClient.sendLogEvent(evt('two'));
+      const second = logClient.sendLogEvent(evt('three'));
+
+      release();
+      await Promise.all([first, second]);
+      await logClient.flushPendingEvents();
+
+      expectSentExactlyOnce(sentTags, ['one', 'two', 'three']);
+    });
+
+    it('TestEventBufferedDuringSendIsNotLost', async () => {
+      /* An event buffered while a batch is being sent must not be added to that
+         batch: sendLogBatch() hands putLogEvents a reference to
+         batch.logEvents, so the event would either land in a payload that is
+         already being serialized or be dropped with the discarded batch.
+
+         This exercises the byte-limit branch rather than the age branch -- the
+         batch stays young and near 1MB, so the large event trips
+         eventBatchExceedsLimit() while the concurrent small one does not. */
+      const { sentTags, release } = stubPutLogEvents();
+      const recorded: string[] = [];
+
+      // Fill the batch to ~900KB without tripping any limit.
+      for (let i = 0; i < 9; i++) {
+        const tag = `fill${i}`;
+        recorded.push(tag);
+        await logClient.sendLogEvent(evt(tag, 100_000));
+      }
+      sinon.assert.notCalled(logClient['logsClient'].putLogEvents as sinon.SinonStub);
+
+      // Trips the 1MB payload limit, so the 9 buffered events start sending.
+      recorded.push('big');
+      const bigEvent = logClient.sendLogEvent(evt('big', 200_000));
+
+      // Still fits, and the batch is young, so this buffers rather than sends.
+      // It must land in a fresh batch, not the one in flight.
+      recorded.push('small');
+      await logClient.sendLogEvent(evt('small', 10_000));
+
+      release();
+      await bigEvent;
+      await logClient.flushPendingEvents();
+
+      expectSentExactlyOnce(sentTags, recorded);
+    });
+
+    it('TestEventIsNotAddedToABatchItWasNotCheckedAgainst', async () => {
+      /* The limit check, the batch swap and the add must stay in one
+         synchronous step. If the send is awaited between the swap and the add,
+         other exports fill the new batch in the meantime and the event lands on
+         a batch that was never checked against it, building a payload over the
+         1MB limit that CloudWatch Logs rejects whole. */
+      const { sentTags, rejectedPayloadBytes, release } = stubPutLogEvents();
+      const recorded: string[] = [];
+      const fill = async (tag: string) => {
+        recorded.push(tag);
+        await logClient.sendLogEvent(evt(tag, 100_000));
+      };
+
+      // Export A fills the batch to ~900KB.
+      for (let i = 0; i < 9; i++) {
+        await fill(`a-fill${i}`);
+      }
+
+      // A's next event trips the 1MB limit, so the ~900KB batch starts sending.
+      recorded.push('a-big');
+      const bigEvent = logClient.sendLogEvent(evt('a-big', 200_000));
+
+      // Export B fills the *new* batch to ~900KB while that send is in flight.
+      for (let i = 0; i < 9; i++) {
+        await fill(`b-fill${i}`);
+      }
+
+      release();
+      await bigEvent;
+
+      // 'a-big' must not have been added to B's ~900KB batch.
+      expect(logClient['eventBatch']!.byteTotal).toBeLessThanOrEqual(CloudWatchLogsClient.CW_MAX_REQUEST_PAYLOAD_BYTES);
+
+      await logClient.flushPendingEvents();
+
+      expect(rejectedPayloadBytes).toEqual([]);
+      expectSentExactlyOnce(sentTags, recorded);
+    });
+  });
+
   it('TestFlushPendingEventsNoBatch', async () => {
     /* Test flush pending events when no batch exists. */
     // Ensure no batch exists

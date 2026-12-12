@@ -340,21 +340,44 @@ export class CloudWatchLogsClient {
         this.eventBatch = this.createEventBatch();
       }
 
-      // Check if we need to send the current batch and create a new one
-      let currentBatch = this.eventBatch;
+      // Decide whether the current batch has to go, swap it out, and add the
+      // event -- all without awaiting in between, so no other export can
+      // observe a half-updated state. Everything that can go wrong here comes
+      // from an await sitting between two of these three steps:
+      //
+      //   - awaiting the send while `this.eventBatch` still points at the batch
+      //     being sent lets anything that runs during the await observe it
+      //     mid-send. flushPendingEvents() would find it non-empty and send it
+      //     a second time, so a forceFlush() during a periodic export reports a
+      //     datapoint twice. A concurrent sendLogEvent() that does not itself
+      //     exceed a limit would addEvent() onto it, and since sendLogBatch()
+      //     hands putLogEvents a reference to batch.logEvents, that event
+      //     either lands in a payload already being serialized or is dropped
+      //     with the batch -- a silently lost datapoint.
+      //
+      //   - awaiting between the limit check and the add lets other exports
+      //     fill the new batch in the meantime, so the event lands on a batch
+      //     that was never checked against it. Nine 100KB events plus a 200KB
+      //     event is a ~1.1MB payload, which CloudWatch Logs rejects whole.
+      //
+      // The event is therefore added to a batch that either passed the check
+      // just above, or was created empty right here -- and a fresh batch always
+      // has room for one event, since validateLogEvent() caps a single event at
+      // 256KB. The send is awaited last, after the state is already consistent.
+      let batchToSend: LogEventBatch | undefined;
       if (
-        this.eventBatchExceedsLimit(currentBatch, eventSize) ||
-        !this.isBatchActive(currentBatch, logEvent.timestamp)
+        this.eventBatchExceedsLimit(this.eventBatch, eventSize) ||
+        !this.isBatchActive(this.eventBatch, logEvent.timestamp)
       ) {
-        // Send the current batch
-        await this.sendLogBatch(currentBatch);
-        // Create a new batch
+        batchToSend = this.eventBatch;
         this.eventBatch = this.createEventBatch();
-        currentBatch = this.eventBatch;
       }
 
-      // Add the log event to the batch
-      currentBatch.addEvent(logEvent, eventSize);
+      this.eventBatch.addEvent(logEvent, eventSize);
+
+      if (batchToSend) {
+        await this.sendLogBatch(batchToSend);
+      }
     } catch (e) {
       diag.error(`Failed to process log event: ${e}`);
       throw e;

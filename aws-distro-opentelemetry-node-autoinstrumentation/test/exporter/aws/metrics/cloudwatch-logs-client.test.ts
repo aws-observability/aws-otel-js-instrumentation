@@ -597,7 +597,8 @@ describe('TestCloudWatchLogsClient', () => {
   // sendLogEvent() used to leave `this.eventBatch` pointing at the batch it was
   // sending for the whole PutLogEvents call. Anything that ran during that
   // await could observe the batch mid-send, which both duplicated and lost
-  // events. These tests pin the three ways that was reachable.
+  // events. These tests pin the ways that was reachable, and that the limit
+  // check, the batch swap and the add stay in one synchronous step.
   describe('ConcurrentBatchHandling', () => {
     // Pads a message out to `pad` bytes so batch byte limits can be driven
     // precisely, while keeping a recoverable tag at the front.
@@ -609,8 +610,14 @@ describe('TestCloudWatchLogsClient', () => {
 
     // Stubs putLogEvents so the first call can be held open, modelling a slow
     // PutLogEvents. Returns the tags that actually reached CloudWatch Logs.
+    //
+    // The stub rejects an over-limit payload the way CloudWatch Logs does --
+    // the whole request fails, taking every event in it -- so a batch built
+    // past the 1MB limit shows up as lost datapoints rather than passing
+    // silently.
     const stubPutLogEvents = () => {
       const sentTags: string[] = [];
+      const rejectedPayloadBytes: number[] = [];
       let release: () => void = () => undefined;
       const firstCallHeld = new Promise<void>(resolve => {
         release = resolve;
@@ -620,16 +627,33 @@ describe('TestCloudWatchLogsClient', () => {
       sinon.stub(logClient['logsClient'], 'putLogEvents').callsFake(async (input: any) => {
         // The AWS SDK serializes the request body before awaiting the round
         // trip, so capture the payload now rather than after the await.
-        const payload = input.logEvents.map((event: Required<LogEvent>) => tagOf(event.message));
+        const events: Required<LogEvent>[] = input.logEvents;
+        const payload = events.map(event => tagOf(event.message));
+        const payloadBytes = events.reduce(
+          (total, event) => total + event.message.length + CloudWatchLogsClient.CW_PER_EVENT_HEADER_BYTES,
+          0
+        );
+
         calls += 1;
         if (calls === 1) {
           await firstCallHeld;
         }
+
+        if (payloadBytes > CloudWatchLogsClient.CW_MAX_REQUEST_PAYLOAD_BYTES) {
+          rejectedPayloadBytes.push(payloadBytes);
+          const error = new Error(
+            `InvalidParameterException: payload of ${payloadBytes} bytes exceeds ` +
+              `${CloudWatchLogsClient.CW_MAX_REQUEST_PAYLOAD_BYTES}`
+          );
+          error.name = 'InvalidParameterException';
+          throw error;
+        }
+
         sentTags.push(...payload);
         return {};
       });
 
-      return { sentTags, release: () => release() };
+      return { sentTags, rejectedPayloadBytes, release: () => release() };
     };
 
     const expectSentExactlyOnce = (sentTags: string[], recorded: string[]) => {
@@ -717,6 +741,45 @@ describe('TestCloudWatchLogsClient', () => {
       await bigEvent;
       await logClient.flushPendingEvents();
 
+      expectSentExactlyOnce(sentTags, recorded);
+    });
+
+    it('TestEventIsNotAddedToABatchItWasNotCheckedAgainst', async () => {
+      /* The limit check, the batch swap and the add must stay in one
+         synchronous step. If the send is awaited between the swap and the add,
+         other exports fill the new batch in the meantime and the event lands on
+         a batch that was never checked against it, building a payload over the
+         1MB limit that CloudWatch Logs rejects whole. */
+      const { sentTags, rejectedPayloadBytes, release } = stubPutLogEvents();
+      const recorded: string[] = [];
+      const fill = async (tag: string) => {
+        recorded.push(tag);
+        await logClient.sendLogEvent(evt(tag, 100_000));
+      };
+
+      // Export A fills the batch to ~900KB.
+      for (let i = 0; i < 9; i++) {
+        await fill(`a-fill${i}`);
+      }
+
+      // A's next event trips the 1MB limit, so the ~900KB batch starts sending.
+      recorded.push('a-big');
+      const bigEvent = logClient.sendLogEvent(evt('a-big', 200_000));
+
+      // Export B fills the *new* batch to ~900KB while that send is in flight.
+      for (let i = 0; i < 9; i++) {
+        await fill(`b-fill${i}`);
+      }
+
+      release();
+      await bigEvent;
+
+      // 'a-big' must not have been added to B's ~900KB batch.
+      expect(logClient['eventBatch']!.byteTotal).toBeLessThanOrEqual(CloudWatchLogsClient.CW_MAX_REQUEST_PAYLOAD_BYTES);
+
+      await logClient.flushPendingEvents();
+
+      expect(rejectedPayloadBytes).toEqual([]);
       expectSentExactlyOnce(sentTags, recorded);
     });
   });

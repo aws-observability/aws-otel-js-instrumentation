@@ -49,19 +49,22 @@ Rules:
 
 ## `v2` specifics
 
-- No `AwsSpanMetricsProcessor` and no Application Signals metrics exporter: nothing is sent to `:4316`, except
-  traces when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` points there.
+- No `AwsSpanMetricsProcessor` and no Application Signals metrics exporter: `v2` sends no Application Signals
+  metrics to `:4316`. By default, traces and span metrics go as OTLP to `:4318`.
 - The `v2` traces default `http://localhost:4318/v1/traces` is also the upstream OpenTelemetry default, and the
   choice is open, under team discussion. Known caveats:
-  - OTLP traces on `:4318` are forwarded to the X-Ray OTLP endpoint, which needs Transaction Search (trace segment
-    destination CloudWatch Logs). Otherwise the CloudWatch agent drops them (`HTTP 400 ... The OTLP API is supported
-    with CloudWatch Logs as a Trace Segment Destination`). Workaround: set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to
-    `http://<agent>:4316/v1/traces`.
+  - By default, `v2` sends traces as OTLP to `:4318`, and the CloudWatch agent forwards them to the X-Ray OTLP
+    endpoint. That needs Transaction Search (trace segment destination CloudWatch Logs); otherwise the agent drops
+    them (`HTTP 400 ... The OTLP API is supported with CloudWatch Logs as a Trace Segment Destination`). Enable
+    Transaction Search before you use `v2`. Pointing `v2` traces at `:4316` instead is not equivalent: the agent's
+    `traces/application_signals` pipeline converts them to X-Ray segments sent with `PutTraceSegments`, so `v2` is
+    no longer OpenTelemetry end to end.
   - The CloudWatch agent's `spanmetrics` connector (`default:otel`, EKS add-on `otlp.spanMetrics.enabled`) ignores the
     span marker, so in `v2` the spans sent to `:4318` are metered a second time (scope `spanmetricsconnector`, from
-    sampled spans only). `dual` does not change the traces endpoint: it is not affected when traces go to `:4316`
-    (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, as in the example below), but traces left on the upstream default
-    `http://localhost:4318/v1/traces` are metered a second time in the same way.
+    sampled spans only). This is not a reason to move `v2` traces to `:4316` (see the previous item). `dual` does not
+    change the traces endpoint: it is not affected when traces go to `:4316` (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`,
+    as in the example below), but traces left on the upstream default `http://localhost:4318/v1/traces` are metered a
+    second time in the same way.
 
 ## Other metrics on the OTLP exporter (`dual` and `v2`)
 

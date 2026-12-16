@@ -13,6 +13,26 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- fix(emf): stop the CloudWatch EMF exporter sending a log batch twice, and losing events buffered while a batch is
+  being sent. `CloudWatchLogsClient.sendLogEvent` left `this.eventBatch` pointing at the batch it was sending for the
+  whole `PutLogEvents` call, so a `forceFlush()` in that window sent the same batch again and over-counted the
+  duplicated datapoints, and a concurrent `sendLogEvent` added to the batch being serialized, silently dropping that
+  datapoint. The batch is now replaced before its send is awaited
+  ([#614](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/614))
+- fix: stop re-binding the meter provider to the instrumentations after `NodeSDK.start()` has already bound it. The
+  duplicate binding registered a second observable callback on every instrument, which made
+  `@opentelemetry/instrumentation-runtime-node` report `nodejs.eventloop.utilization` as 1 on every export, even from a
+  completely idle process
+  ([#609](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/609))
+- Add Node.js 26 support and list `nodejs26.x` in the Lambda layer compatible runtimes
+  ([#612](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/612))
+- feat(openai-agents): record `gen_ai.tool.definitions` for the tools and handoffs sent to the model on chat and
+  `invoke_agent` spans, for Responses API, Chat Completions, and AI SDK models, including streamed responses.
+  Description and parameters are recorded only with content capture on. The `invoke_agent` span omits the
+  attribute if the agent's tool list changes between turns. Chat Completions and AI SDK chat spans previously had
+  no tool definitions, and agent spans only had tool names. Agents without tools no longer record an empty list
+  ([#590](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/590))
+
 ## v0.15.0 - 2026-11-20
 
 - fix: in Lambda, treat empty `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` values as

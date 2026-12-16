@@ -68,6 +68,11 @@
     "semver": "^7.6.0",
     "util": "0.12.5"
   },
+  "overrides": {
+    "lerna": {
+      "yargs": "17.7.3"
+    }
+  },
   "changelog": {
     "labels": {
       "breaking": ":boom: Breaking Change",

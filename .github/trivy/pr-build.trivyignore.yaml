@@ -42,3 +42,9 @@ vulnerabilities:
     purls:
       - "pkg:npm/minimatch@9.0.9"
     expired_at: 2026-12-31
+
+  - id: CVE-2026-144291
+    statement: "glob absolute `ignore` pattern silently bypassed when the root/cwd path contains braces. Transitive dependency; we do not call glob with the `ignore` option, and every version up to 14.0.5 is affected, so the fix is only in a new major version (14.0.6) - same situation as the existing CVE-2026-118773 entry. https://avd.aquasec.com/nvd/cve-2026-144291"
+    purls:
+      - "pkg:npm/glob@10.5.0"
+    expired_at: 2026-12-31

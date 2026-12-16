@@ -677,6 +677,74 @@ describe('Register', function () {
     });
   });
 
+  // Regression test for https://github.com/aws-observability/aws-otel-js-instrumentation/issues/605.
+  // register.ts must not re-bind the meter provider after sdk.start() has already bound it. A second
+  // bind re-runs each instrumentation's `_updateMetricInstruments()`, which registers a duplicate
+  // observable callback that is never unregistered. instrumentation-runtime-node's event loop
+  // utilization collector is stateful, so the duplicate measures a zero-length window right after the
+  // first callback consumed the interval and overwrites the gauge with 1 on every single export.
+  describe('Runtime event loop utilization', () => {
+    it('exports fractional values from an idle process', () => {
+      const script = `
+        const assert = require('assert');
+        const http = require('node:http');
+        const values = [];
+        const receiver = http.createServer(async (req, res) => {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          try {
+            const payload = JSON.parse(Buffer.concat(chunks).toString());
+            for (const resource of payload.resourceMetrics ?? [])
+              for (const scope of resource.scopeMetrics ?? [])
+                for (const metric of scope.metrics ?? [])
+                  if (metric.name === 'nodejs.eventloop.utilization')
+                    values.push(metric.gauge.dataPoints[0].asDouble);
+          } catch (err) {
+            console.error('could not parse metrics export: ' + err.message);
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end('{}');
+        });
+        receiver.listen(0, '127.0.0.1', () => {
+          process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT =
+            'http://127.0.0.1:' + receiver.address().port + '/v1/metrics';
+          require('../build/src/register.js');
+          setTimeout(() => {
+            console.log('utilization values: ' + JSON.stringify(values));
+            assert.ok(values.length >= 2, 'expected at least 2 exports, got ' + values.length);
+            for (const value of values) {
+              assert.ok(value < 0.9, 'idle utilization should be fractional, got ' + value);
+            }
+            process.exit(0);
+          }, 4000);
+        });
+      `;
+      const proc = spawnSync(process.execPath, ['-e', script], {
+        cwd: __dirname,
+        timeout: 20000,
+        killSignal: 'SIGKILL',
+        env: {
+          ...process.env,
+          // Agent observability is enabled only to keep this test fast: it is the configuration that
+          // detects resources with the env detector alone. The default configuration also runs the AWS
+          // detectors, whose IMDS probe leaves async resource attributes pending for ~5s, and metric
+          // exports do not start until they settle. The meter binding under test is the same either way.
+          AGENT_OBSERVABILITY_ENABLED: 'true',
+          AWS_REGION: 'us-east-1',
+          OTEL_NODE_ENABLED_INSTRUMENTATIONS: 'runtime-node',
+          OTEL_METRICS_EXPORTER: 'otlp',
+          OTEL_EXPORTER_OTLP_PROTOCOL: 'http/json',
+          OTEL_METRIC_EXPORT_INTERVAL: '400',
+          OTEL_TRACES_EXPORTER: 'none',
+          OTEL_LOGS_EXPORTER: 'none',
+          OTEL_LOG_LEVEL: 'NONE',
+          OTEL_AWS_APPLICATION_SIGNALS_ENABLED: 'false',
+        },
+      });
+      assert.ifError(proc.error);
+      assert.equal(proc.status, 0, `${proc.stdout?.toString()}\n${proc.stderr?.toString()}`);
+    });
+  });
+
   describe('Healthcheck suppression', () => {
     it('suppresses /ping for incoming HTTP requests', () => {
       const { isHttpPingRequest } = require('../src/register');

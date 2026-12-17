@@ -13,6 +13,12 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- fix(emf): stop the CloudWatch EMF exporter sending a log batch twice, and losing events buffered while a batch is
+  being sent. `CloudWatchLogsClient.sendLogEvent` left `this.eventBatch` pointing at the batch it was sending for the
+  whole `PutLogEvents` call, so a `forceFlush()` in that window sent the same batch again and over-counted the
+  duplicated datapoints, and a concurrent `sendLogEvent` added to the batch being serialized, silently dropping that
+  datapoint. The batch is now replaced before its send is awaited
+  ([#614](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/614))
 - fix: stop re-binding the meter provider to the instrumentations after `NodeSDK.start()` has already bound it. The
   duplicate binding registered a second observable callback on every instrument, which made
   `@opentelemetry/instrumentation-runtime-node` report `nodejs.eventloop.utilization` as 1 on every export, even from a

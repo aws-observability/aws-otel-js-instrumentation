@@ -162,6 +162,17 @@ function setCaptureContent(enabled: boolean): void {
   }
 }
 
+// Walks parent links, since SDK versions with task and turn spans add layers between agent, workflow, and LLM spans.
+function isDescendantOf(spans: ReadableSpan[], span: ReadableSpan, ancestor: ReadableSpan): boolean {
+  const spansById = new Map(spans.map(s => [s.spanContext().spanId, s]));
+  let parent = spansById.get(span.parentSpanContext?.spanId ?? '');
+  while (parent) {
+    if (parent === ancestor) return true;
+    parent = spansById.get(parent.parentSpanContext?.spanId ?? '');
+  }
+  return false;
+}
+
 describe('OpenAI Agents Instrumentation', function () {
   this.timeout(15000);
 
@@ -1348,7 +1359,7 @@ const { OPENAI_RESPONSES_API_CHAT_RESPONSE } = require(${JSON.stringify(
       expect(refundSpan).toBeDefined();
       // The RefundAgent's model call is the last chat span to end.
       const chatSpans = spans.filter(span => span.attributes[ATTR_GEN_AI_OPERATION_NAME] === 'chat');
-      expect(chatSpans[chatSpans.length - 1].parentSpanContext?.spanId).toBe(refundSpan!.spanContext().spanId);
+      expect(isDescendantOf(spans, chatSpans[chatSpans.length - 1], refundSpan!)).toBe(true);
     });
 
     it('nests the workflow span of a trace opened inside another trace', async () => {
@@ -1361,9 +1372,7 @@ const { OPENAI_RESPONSES_API_CHAT_RESPONSE } = require(${JSON.stringify(
       const outerSpan = findSpan(spans, 'invoke_workflow Outer workflow')!;
       const innerSpan = findSpan(spans, 'invoke_workflow Inner workflow')!;
       expect(innerSpan.parentSpanContext?.spanId).toBe(outerSpan.spanContext().spanId);
-      expect(findSpan(spans, 'invoke_agent InnerAgent')!.parentSpanContext?.spanId).toBe(
-        innerSpan.spanContext().spanId
-      );
+      expect(isDescendantOf(spans, findSpan(spans, 'invoke_agent InnerAgent')!, innerSpan)).toBe(true);
       expect(new Set(spans.map(span => span.spanContext().traceId)).size).toBe(1);
     });
   });
@@ -1421,15 +1430,13 @@ const { OPENAI_RESPONSES_API_CHAT_RESPONSE } = require(${JSON.stringify(
       });
 
       const spans = getTestSpans();
-      const workflowSpans = spans.filter(
-        span => span.attributes[ATTR_GEN_AI_OPERATION_NAME] === GEN_AI_OPERATION_NAME_VALUE_INVOKE_WORKFLOW
-      );
-      expect(workflowSpans.length).toBe(1);
-      expect(workflowSpans[0].status.code).toBe(SpanStatusCode.UNSET);
+      // SDK versions with task spans also emit a child invoke_workflow span per run.
+      const sessionSpans = spans.filter(span => span.name === 'invoke_workflow Support session');
+      expect(sessionSpans.length).toBe(1);
+      expect(sessionSpans[0].status.code).toBe(SpanStatusCode.UNSET);
       for (const agentName of ['ErrorAgent', 'RetryAgent']) {
-        expect(spans.find(span => span.name === `invoke_agent ${agentName}`)!.parentSpanContext?.spanId).toBe(
-          workflowSpans[0].spanContext().spanId
-        );
+        const agentSpan = spans.find(span => span.name === `invoke_agent ${agentName}`)!;
+        expect(isDescendantOf(spans, agentSpan, sessionSpans[0])).toBe(true);
       }
       expect(new Set(spans.map(span => span.spanContext().traceId)).size).toBe(1);
     });

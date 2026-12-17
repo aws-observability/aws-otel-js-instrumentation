@@ -3,7 +3,7 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-import { context } from '@opentelemetry/api';
+import { Context, context } from '@opentelemetry/api';
 import {
   InstrumentationBase,
   InstrumentationNodeModuleDefinition,
@@ -19,11 +19,14 @@ import {
   detectConflictingInstrumentation,
 } from '../../utils';
 import { tryWrap, tryUnwrap } from '../common/instrumentation-utils';
+import { SdkCurrentSpanContext, toStaticContext } from './sdk-current-span-context';
 
 export const INSTRUMENTATION_NAME = '@aws/aws-distro-opentelemetry-instrumentation-openai-agents';
 export const INSTRUMENTATION_SHORT_NAME = 'aws_openai_agents';
 
 const SUPPORTED_VERSIONS = ['>=0.1.0'];
+const TRACE_SCOPE_FUNCTIONS = ['withTrace', 'getOrCreateTrace'];
+
 const MODEL_METHODS = ['getResponse', 'getStreamedResponse'];
 
 export class OpenAIAgentsInstrumentation extends InstrumentationBase<OpenAIAgentsInstrumentationConfig> {
@@ -68,6 +71,8 @@ export class OpenAIAgentsInstrumentation extends InstrumentationBase<OpenAIAgent
     const unpatchCore = (_moduleExports: any) => this._unpatch();
     const patchCreateSpans = (moduleExports: any) => this._wrapCreateSpansWithOtelContext(moduleExports);
     const unpatchCreateSpans = (moduleExports: any) => this._unwrapCreateSpansWithOtelContext(moduleExports);
+    const patchContext = (moduleExports: any) => this._wrapTraceScopesWithSdkContext(moduleExports);
+    const unpatchContext = (moduleExports: any) => this._unwrapTraceScopesWithSdkContext(moduleExports);
     const patchModels = (classNames: string[]) => (moduleExports: any) =>
       this._wrapModelsWithRequestContext(moduleExports, classNames);
     const unpatchModels = (classNames: string[]) => (moduleExports: any) =>
@@ -88,6 +93,18 @@ export class OpenAIAgentsInstrumentation extends InstrumentationBase<OpenAIAgent
           SUPPORTED_VERSIONS,
           patchCreateSpans,
           unpatchCreateSpans
+        ),
+        new InstrumentationNodeModuleFile(
+          '@openai/agents-core/dist/tracing/context.mjs',
+          SUPPORTED_VERSIONS,
+          patchContext,
+          unpatchContext
+        ),
+        new InstrumentationNodeModuleFile(
+          '@openai/agents-core/dist/tracing/context.js',
+          SUPPORTED_VERSIONS,
+          patchContext,
+          unpatchContext
         ),
       ]),
       new InstrumentationNodeModuleDefinition(
@@ -215,6 +232,76 @@ export class OpenAIAgentsInstrumentation extends InstrumentationBase<OpenAIAgent
     for (const key of Object.keys(moduleExports)) {
       if (typeof moduleExports[key] !== 'function') continue;
       if (!key.match(/^with\w+Span$/)) continue;
+      tryUnwrap(() => this._unwrap(moduleExports, key), `OpenAI Agents ${key}`);
+    }
+  }
+
+  // Runs each SDK trace scope (every Runner.run goes through one) in an SdkCurrentSpanContext, so
+  // code the SDK runs outside the withSpan callbacks, such as streamed model calls, still sees
+  // the OTel span of the SDK's current span, or the workflow span when no SDK span is current.
+  private _wrapTraceScopesWithSdkContext(moduleExports: any): any {
+    const instrumentation = this;
+    const getCurrentSpan = moduleExports.getCurrentSpan;
+    const getCurrentTrace = moduleExports.getCurrentTrace;
+    if (typeof getCurrentSpan !== 'function' || typeof getCurrentTrace !== 'function') {
+      this._diag.warn('Could not find getCurrentSpan/getCurrentTrace on @openai/agents-core tracing context');
+      return moduleExports;
+    }
+
+    const resolveSdkContext = (): Context | undefined => {
+      const processor = instrumentation._processor;
+      if (!processor || processor.disabled) return undefined;
+      const sdkSpan = getCurrentSpan();
+      const spanContext = sdkSpan ? processor.getOtelContext(sdkSpan.spanId) : undefined;
+      if (spanContext) return spanContext;
+      const sdkTrace = getCurrentTrace();
+      return sdkTrace ? processor.getWorkflowOtelContext(sdkTrace.traceId) : undefined;
+    };
+
+    for (const key of TRACE_SCOPE_FUNCTIONS) {
+      if (typeof moduleExports[key] !== 'function') continue;
+      tryWrap(
+        () =>
+          this._wrap(moduleExports, key, (original: any) => {
+            return function (this: any, ...args: any[]) {
+              // withTrace(trace, fn, options) and getOrCreateTrace(fn, options)
+              const fnIndex = key === 'withTrace' ? 1 : 0;
+              const fn = args[fnIndex];
+              if (typeof fn !== 'function') return original.apply(this, args);
+
+              // Resolve the caller's context now: once the SDK enters a nested trace, resolving it would
+              // look up the new trace, so its workflow span would lose the outer trace as its parent.
+              const parentContext = toStaticContext(context.active());
+              const sdkContext = new SdkCurrentSpanContext(parentContext, resolveSdkContext);
+              const outerTrace = getCurrentTrace();
+              args[fnIndex] = async function (this: any, ...fnArgs: any[]) {
+                // getOrCreateTrace reuses an existing trace without opening a scope of its own.
+                const sdkTrace = getCurrentTrace();
+                try {
+                  return await context.with(sdkContext, () => fn.apply(this, fnArgs));
+                } catch (error) {
+                  // The SDK only ends a trace when its scope returns, so a run that throws never
+                  // reaches onTraceEnd. End the workflow span here so it is still exported.
+                  // see: https://github.com/openai/openai-agents-js/blob/v0.8.5/packages/agents-core/src/tracing/context.ts (_wrapFunctionWithTraceLifecycle)
+                  if (sdkTrace && sdkTrace !== outerTrace) {
+                    instrumentation._processor?.endWorkflowWithError(sdkTrace.traceId, error);
+                  }
+                  throw error;
+                }
+              };
+              return context.with(parentContext, () => original.apply(this, args));
+            };
+          }),
+        `OpenAI Agents ${key}`
+      );
+    }
+
+    return moduleExports;
+  }
+
+  private _unwrapTraceScopesWithSdkContext(moduleExports: any): void {
+    for (const key of TRACE_SCOPE_FUNCTIONS) {
+      if (typeof moduleExports[key] !== 'function') continue;
       tryUnwrap(() => this._unwrap(moduleExports, key), `OpenAI Agents ${key}`);
     }
   }

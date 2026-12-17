@@ -19,40 +19,13 @@ import {
   detectConflictingInstrumentation,
 } from '../../utils';
 import { tryWrap, tryUnwrap } from '../common/instrumentation-utils';
+import { SdkCurrentSpanContext, toStaticContext } from './sdk-current-span-context';
 
 export const INSTRUMENTATION_NAME = '@aws/aws-distro-opentelemetry-instrumentation-openai-agents';
 export const INSTRUMENTATION_SHORT_NAME = 'aws_openai_agents';
 
 const SUPPORTED_VERSIONS = ['>=0.1.0'];
 const TRACE_SCOPE_FUNCTIONS = ['withTrace', 'getOrCreateTrace'];
-
-// The SDK tracks its current span with AsyncLocalStorage.enterWith, which OTel context cannot follow.
-// Streamed model calls start their span that way inside an async generator driven by a detached
-// stream loop, so HTTP calls made while reading the stream would otherwise have no parent.
-// This context resolves the OTel context of the SDK's current span on every lookup.
-// see: https://github.com/openai/openai-agents-js/blob/v0.8.5/packages/agents-core/src/tracing/context.ts#L148-L160
-class SdkCurrentSpanContext implements Context {
-  constructor(private readonly _base: Context, private readonly _resolve: () => Context | undefined) {}
-
-  private _current(): Context {
-    return this._resolve() ?? this._base;
-  }
-
-  getValue(key: symbol): unknown {
-    return this._current().getValue(key);
-  }
-
-  // Layering a value keeps the context dynamic. The model wrapper adds the ModelRequest before the SDK
-  // starts the streamed response span inside its generator, so a snapshot would pin the stream's HTTP
-  // calls to the agent span. A span set on top (trace.setSpan) still takes over, as it is applied last.
-  setValue(key: symbol, value: unknown): Context {
-    return new SdkCurrentSpanContext(this._base.setValue(key, value), () => this._resolve()?.setValue(key, value));
-  }
-
-  deleteValue(key: symbol): Context {
-    return new SdkCurrentSpanContext(this._base.deleteValue(key), () => this._resolve()?.deleteValue(key));
-  }
-}
 
 const MODEL_METHODS = ['getResponse', 'getStreamedResponse'];
 
@@ -296,7 +269,10 @@ export class OpenAIAgentsInstrumentation extends InstrumentationBase<OpenAIAgent
               const fn = args[fnIndex];
               if (typeof fn !== 'function') return original.apply(this, args);
 
-              const sdkContext = new SdkCurrentSpanContext(context.active(), resolveSdkContext);
+              // Resolve the caller's context now: once the SDK enters a nested trace, resolving it would
+              // look up the new trace, so its workflow span would lose the outer trace as its parent.
+              const parentContext = toStaticContext(context.active());
+              const sdkContext = new SdkCurrentSpanContext(parentContext, resolveSdkContext);
               const outerTrace = getCurrentTrace();
               args[fnIndex] = async function (this: any, ...fnArgs: any[]) {
                 // getOrCreateTrace reuses an existing trace without opening a scope of its own.
@@ -313,7 +289,7 @@ export class OpenAIAgentsInstrumentation extends InstrumentationBase<OpenAIAgent
                   throw error;
                 }
               };
-              return original.apply(this, args);
+              return context.with(parentContext, () => original.apply(this, args));
             };
           }),
         `OpenAI Agents ${key}`

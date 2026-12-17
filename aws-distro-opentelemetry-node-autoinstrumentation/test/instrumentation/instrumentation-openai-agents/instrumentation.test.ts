@@ -75,7 +75,16 @@ import {
 } from '../test-fixtures';
 import { expect } from 'expect';
 import { validateOtelGenaiSchema } from '../otel-schema-validator';
-import { Agent, Runner, tool, OpenAIProvider, hostedMcpTool, webSearchTool } from '@openai/agents';
+import {
+  Agent,
+  Runner,
+  tool,
+  OpenAIProvider,
+  hostedMcpTool,
+  setTraceProcessors,
+  webSearchTool,
+  withTrace,
+} from '@openai/agents';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createAmazonBedrock } from '@ai-sdk/amazon-bedrock';
 import { createAzure } from '@ai-sdk/azure';
@@ -1290,6 +1299,73 @@ const { OPENAI_RESPONSES_API_CHAT_RESPONSE } = require(${JSON.stringify(
       expect(workflowSpan.name).toBe('invoke_workflow Order workflow');
       expect(agentSpan.parentSpanContext?.spanId).toBe(workflowSpan.spanContext().spanId);
     });
+
+    const functionCallResponse = (name: string) => ({
+      ...OPENAI_RESPONSES_API_TOOL_CALL_RESPONSE,
+      output: [
+        {
+          type: 'function_call',
+          id: `fc_${name}`,
+          call_id: `call_${name}`,
+          name,
+          arguments: '{}',
+          status: 'completed',
+        },
+      ],
+    });
+
+    // setTraceProcessors shuts down our processor, which drops the workflow span of the run in flight,
+    // so the spans the run starts next have neither an SDK parent entry nor a workflow entry.
+    it('keeps a run going when the SDK trace processors are replaced mid-run', async () => {
+      const refundAgent = new Agent({ name: 'RefundAgent', instructions: 'Handle refunds.', model: OPENAI_MODEL });
+      const resetProcessors = tool({
+        name: 'reset_processors',
+        description: 'Replaces the SDK trace processors.',
+        parameters: z.object({}),
+        execute: async () => {
+          setTraceProcessors([]);
+          return 'done';
+        },
+      });
+      const triageAgent = new Agent({
+        name: 'TriageAgent',
+        instructions: 'Hand off refunds.',
+        model: OPENAI_MODEL,
+        tools: [resetProcessors],
+        handoffs: [refundAgent],
+      });
+      const runner = createRunner([
+        functionCallResponse('reset_processors'),
+        functionCallResponse('transfer_to_RefundAgent'),
+        OPENAI_RESPONSES_API_CHAT_RESPONSE,
+      ]);
+
+      const result = await runner.run(triageAgent, 'I want a refund.');
+
+      expect(result.finalOutput).toBeDefined();
+      const spans = getTestSpans();
+      const refundSpan = findSpan(spans, 'invoke_agent RefundAgent');
+      expect(refundSpan).toBeDefined();
+      // The RefundAgent's model call is the last chat span to end.
+      const chatSpans = spans.filter(span => span.attributes[ATTR_GEN_AI_OPERATION_NAME] === 'chat');
+      expect(chatSpans[chatSpans.length - 1].parentSpanContext?.spanId).toBe(refundSpan!.spanContext().spanId);
+    });
+
+    it('nests the workflow span of a trace opened inside another trace', async () => {
+      const agent = new Agent({ name: 'InnerAgent', instructions: 'Be brief.', model: OPENAI_MODEL });
+      const runner = createRunner([OPENAI_RESPONSES_API_CHAT_RESPONSE]);
+
+      await withTrace('Outer workflow', () => withTrace('Inner workflow', () => runner.run(agent, 'Hello')));
+
+      const spans = getTestSpans();
+      const outerSpan = findSpan(spans, 'invoke_workflow Outer workflow')!;
+      const innerSpan = findSpan(spans, 'invoke_workflow Inner workflow')!;
+      expect(innerSpan.parentSpanContext?.spanId).toBe(outerSpan.spanContext().spanId);
+      expect(findSpan(spans, 'invoke_agent InnerAgent')!.parentSpanContext?.spanId).toBe(
+        innerSpan.spanContext().spanId
+      );
+      expect(new Set(spans.map(span => span.spanContext().traceId)).size).toBe(1);
+    });
   });
 
   describe('error handling', function () {
@@ -1330,6 +1406,32 @@ const { OPENAI_RESPONSES_API_CHAT_RESPONSE } = require(${JSON.stringify(
       const agentSpan = spans.find(span => span.name === 'invoke_agent ErrorAgent');
       expect(agentSpan!.parentSpanContext?.spanId).toBe(workflowSpan!.spanContext().spanId);
       expect((instrumentation._processor as any)._workflowMap.size).toBe(0);
+    });
+
+    // A run inside an app trace reuses that trace, so its failure must not end the app's workflow span.
+    it('keeps the workflow span of an app trace open when a run inside it fails', async () => {
+      const failingRunner = createRunner([OPENAI_RESPONSES_API_ERROR_RESPONSE], 500);
+      const runner = createRunner([OPENAI_RESPONSES_API_CHAT_RESPONSE]);
+      const errorAgent = new Agent({ name: 'ErrorAgent', instructions: 'Be helpful.', model: OPENAI_MODEL });
+      const retryAgent = new Agent({ name: 'RetryAgent', instructions: 'Be helpful.', model: OPENAI_MODEL });
+
+      await withTrace('Support session', async () => {
+        await expect(failingRunner.run(errorAgent, 'Hello')).rejects.toThrow();
+        await runner.run(retryAgent, 'Hello');
+      });
+
+      const spans = getTestSpans();
+      const workflowSpans = spans.filter(
+        span => span.attributes[ATTR_GEN_AI_OPERATION_NAME] === GEN_AI_OPERATION_NAME_VALUE_INVOKE_WORKFLOW
+      );
+      expect(workflowSpans.length).toBe(1);
+      expect(workflowSpans[0].status.code).toBe(SpanStatusCode.UNSET);
+      for (const agentName of ['ErrorAgent', 'RetryAgent']) {
+        expect(spans.find(span => span.name === `invoke_agent ${agentName}`)!.parentSpanContext?.spanId).toBe(
+          workflowSpans[0].spanContext().spanId
+        );
+      }
+      expect(new Set(spans.map(span => span.spanContext().traceId)).size).toBe(1);
     });
   });
 

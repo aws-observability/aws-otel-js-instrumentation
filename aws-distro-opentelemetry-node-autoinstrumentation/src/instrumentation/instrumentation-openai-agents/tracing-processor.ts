@@ -69,6 +69,7 @@ import {
   toToolAttributeValue,
   tryParseJson,
 } from '../common/instrumentation-utils';
+import { toStaticContext } from './sdk-current-span-context';
 
 // The SDK only exposes tool definitions on the ModelRequest passed to the model, so the
 // instrumentation runs model calls in a context carrying the request.
@@ -189,7 +190,7 @@ export class OpenTelemetryTracingProcessor implements TracingProcessor {
   async onTraceStart(sdkTrace: SdkTrace): Promise<void> {
     if (this._disabled || this._workflowMap.has(sdkTrace.traceId)) return;
 
-    const parentContext = context.active();
+    const parentContext = toStaticContext(context.active());
     const otelSpan = this._tracer.startSpan(
       sdkTrace.name
         ? `${GEN_AI_OPERATION_NAME_VALUE_INVOKE_WORKFLOW} ${sdkTrace.name}`
@@ -260,7 +261,7 @@ export class OpenTelemetryTracingProcessor implements TracingProcessor {
       return;
     }
 
-    const parentContext = parentEntry?.otelContext || workflowEntry?.otelContext || context.active();
+    const parentContext = parentEntry?.otelContext || workflowEntry?.otelContext || toStaticContext(context.active());
     const { name, kind } = this._getSpanNameAndKind(spanData);
 
     const otelSpan = this._tracer.startSpan(name, { kind }, parentContext);

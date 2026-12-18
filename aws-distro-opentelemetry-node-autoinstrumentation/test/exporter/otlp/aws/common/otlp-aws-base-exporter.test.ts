@@ -25,8 +25,17 @@ export abstract class OTLPAwsBaseExporterTest<Payload> {
   protected scope!: nock.Scope;
   private requestInterceptor!: nock.Interceptor;
   private unmatchedRequests: string[] = [];
-  private readonly recordUnmatchedRequest = (req: { method?: string; path?: string }) => {
-    this.unmatchedRequests.push(`${req.method} ${req.path}`);
+  // Only requests to the exporter's own host count: nock also reports requests that timers left behind
+  // by other test files send (for example to a local collector), which are not this exporter's. When
+  // the host has interceptors but none matches, nock passes the request first and the normalized
+  // options (which carry the hostname) second; otherwise it passes only the options.
+  private readonly recordUnmatchedRequest = (
+    req: { method?: string; path?: string; hostname?: string },
+    options?: { hostname?: string }
+  ) => {
+    if ((options ?? req).hostname === new URL(this.getEndpoint()).hostname) {
+      this.unmatchedRequests.push(`${req.method} ${req.path}`);
+    }
   };
 
   protected abstract getEndpoint(): string;

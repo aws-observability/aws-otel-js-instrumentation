@@ -28,6 +28,16 @@ runs:
       with:
         name: ${{ inputs.staging_tarball}}
         path: ./aws-distro-opentelemetry-node-autoinstrumentation/
+    # The layer depends on this repository's CloudWatch plugin for OpenTelemetry (ADOT depends on it),
+    # under the fixed file name that lambda-layer/build.sh also uses. The plugin was compiled by the
+    # repository-wide `npm run compile` of the artifacts build.
+    - name: Pack CloudWatch Plugin Tarball
+      shell: bash
+      run: |
+        rm -f aws-cloudwatch-plugin-otel*.tgz
+        npm pack
+        mv aws-cloudwatch-plugin-otel-*.tgz aws-cloudwatch-plugin-otel.tgz
+      working-directory: ./cloudwatch-plugin-otel
     - name: Setup Layer Tools
       shell: bash
       run: npm install

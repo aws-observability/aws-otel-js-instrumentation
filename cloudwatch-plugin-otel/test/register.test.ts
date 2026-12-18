@@ -183,3 +183,106 @@ describe('register (load-time fail-safe)', () => {
     );
   });
 });
+
+// A host distribution (ADOT JavaScript) bundles this package, registers SpanMetricsProcessor itself,
+// and claims the wiring before it constructs its NodeSDK. The patched NodeSDK must then behave exactly
+// like the original one: no second processor, no second sampler wrap, no bind.
+describe('register (host distribution owns the wiring)', () => {
+  const REGISTER_PATH = require.resolve('../src/register');
+  /* eslint-disable @typescript-eslint/no-var-requires */
+  const api = require('@opentelemetry/api');
+  const sdkNode = require('@opentelemetry/sdk-node');
+  const { AlwaysOnSampler, InMemorySpanExporter, SimpleSpanProcessor } = require('@opentelemetry/sdk-trace-base');
+  const { AlwaysRecordSampler } = require('../src/always-record-sampler');
+  const { SpanMetricsProcessor } = require('../src/span-metrics-processor');
+  const hostWiring = require('../src/internal/host-wiring');
+  /* eslint-enable @typescript-eslint/no-var-requires */
+
+  let originalDescriptor: PropertyDescriptor | undefined;
+  let prevMetrics: string | undefined;
+  let sdk: any;
+
+  beforeEach(() => {
+    originalDescriptor = Object.getOwnPropertyDescriptor(sdkNode, 'NodeSDK');
+    prevMetrics = process.env.OTEL_METRICS_EXPORTER;
+    process.env.OTEL_METRICS_EXPORTER = 'none';
+    delete require.cache[REGISTER_PATH];
+    require(REGISTER_PATH);
+  });
+
+  afterEach(async () => {
+    if (sdk) {
+      await sdk.shutdown().catch(() => {});
+      sdk = undefined;
+    }
+    if (originalDescriptor) {
+      Object.defineProperty(sdkNode, 'NodeSDK', originalDescriptor);
+    }
+    delete require.cache[REGISTER_PATH];
+    hostWiring.resetHostWiringForTest();
+    if (prevMetrics === undefined) delete process.env.OTEL_METRICS_EXPORTER;
+    else process.env.OTEL_METRICS_EXPORTER = prevMetrics;
+    api.trace.disable();
+    api.context.disable();
+    api.propagation.disable();
+    api.metrics.disable();
+    api.diag.disable();
+  });
+
+  function activeProcessors(instance: any): unknown[] {
+    return instance._tracerProvider._activeSpanProcessor._spanProcessors;
+  }
+
+  it('marks the patched NodeSDK as honoring the host claim', () => {
+    assert.strictEqual(sdkNode.NodeSDK[hostWiring.HOST_AWARE_REGISTER_KEY], true);
+  });
+
+  it('adds no processor and keeps the sampler when the host claimed the wiring', () => {
+    const logs: string[] = [];
+    const capture = (...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+      return true;
+    };
+    api.diag.setLogger(
+      { error: capture, warn: capture, info: capture, debug: capture, verbose: capture },
+      api.DiagLogLevel.ALL
+    );
+    hostWiring.disableAutoConfiguration();
+
+    const sampler = new AlwaysOnSampler();
+    const exporting = new SimpleSpanProcessor(new InMemorySpanExporter());
+    const config = { sampler, spanProcessors: [exporting] };
+    sdk = new sdkNode.NodeSDK(config);
+    sdk.start();
+
+    assert.strictEqual(config.sampler, sampler, 'the sampler must not be wrapped');
+    assert.deepStrictEqual(activeProcessors(sdk), [exporting]);
+    assert.ok(
+      logs.some(m => m.includes('wired by the host distribution')),
+      JSON.stringify(logs)
+    );
+    assert.ok(!logs.some(m => m.includes('[span-metrics] active')), JSON.stringify(logs));
+  });
+
+  it('does not wrap a sampler that already records every span', () => {
+    const host = AlwaysRecordSampler.create(new AlwaysOnSampler());
+    const config = { sampler: host, spanProcessors: [new SimpleSpanProcessor(new InMemorySpanExporter())] };
+    sdk = new sdkNode.NodeSDK(config);
+    sdk.start();
+
+    assert.strictEqual(config.sampler, host, 'a record-forcing sampler must not be wrapped again');
+    assert.strictEqual(activeProcessors(sdk).filter(p => p instanceof SpanMetricsProcessor).length, 1);
+  });
+
+  it('still wraps an ordinary sampler and adds one processor without a host claim', () => {
+    const config: Record<string, any> = {
+      sampler: new AlwaysOnSampler(),
+      spanProcessors: [new SimpleSpanProcessor(new InMemorySpanExporter())],
+    };
+    sdk = new sdkNode.NodeSDK(config);
+    sdk.start();
+
+    assert.ok(config.sampler instanceof AlwaysRecordSampler);
+    assert.strictEqual(activeProcessors(sdk).filter(p => p instanceof SpanMetricsProcessor).length, 1);
+  });
+});

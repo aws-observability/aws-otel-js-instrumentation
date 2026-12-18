@@ -4,15 +4,17 @@ FROM node:20-alpine
 # Set the working directory inside the container
 WORKDIR /mongodb
 
-# Copy the relevant files
-COPY ./dist/$DISTRO /mongodb
-COPY ./contract-tests/images/applications/mongodb /mongodb
-
-
+# The ADOT tarball and the CloudWatch plugin for OpenTelemetry tarball (ADOT depends on it), both
+# packed from this repository into dist/
 ARG DISTRO
+ARG PLUGIN
+
+# Copy the relevant files
+COPY ./dist/${DISTRO} ./dist/${PLUGIN} /mongodb/
+COPY ./contract-tests/images/applications/mongodb /mongodb
 # Install dependencies
 RUN npm install
-RUN npm install ./${DISTRO}
+RUN npm install ./${PLUGIN} ./${DISTRO}
 
 # Expose the port the app runs on
 EXPOSE 8080

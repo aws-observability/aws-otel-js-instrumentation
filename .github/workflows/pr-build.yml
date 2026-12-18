@@ -147,14 +147,19 @@ jobs:
         run: |
           cd aws-distro-opentelemetry-node-autoinstrumentation
           npm pack
+          cd ../cloudwatch-plugin-otel
+          npm pack
           cd ..
           mkdir -p dist
           mv aws-distro-opentelemetry-node-autoinstrumentation/aws-aws-distro-opentelemetry-node-autoinstrumentation-*.tgz dist/
+          mv cloudwatch-plugin-otel/aws-cloudwatch-plugin-otel-*.tgz dist/
       - name: Upload distro tarball
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 #v4.6.2
         with:
           name: distro-tarball
-          path: dist/aws-aws-distro-opentelemetry-node-autoinstrumentation-*.tgz
+          path: |
+            dist/aws-aws-distro-opentelemetry-node-autoinstrumentation-*.tgz
+            dist/aws-cloudwatch-plugin-otel-*.tgz
           retention-days: 1
 
   build-and-scan-image:

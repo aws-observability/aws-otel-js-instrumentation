@@ -131,6 +131,17 @@ Your sampling config (`OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`) is honor
 automatically. If your metric export interval is short, ensure
 `OTEL_METRIC_EXPORT_TIMEOUT` <= `OTEL_METRIC_EXPORT_INTERVAL` (an SDK constraint).
 
+### With ADOT JavaScript (host distributions)
+
+ADOT JavaScript bundles this package. With Application Signals enabled and `CLOUDWATCH_APM_MODE=dual` or `v2`, ADOT
+registers `SpanMetricsProcessor` itself and calls `disableAutoConfiguration()` before it constructs its NodeSDK, so
+you do not need this package's register hook. If you load it anyway, it stands down (`Span metrics: wired by the host
+distribution ...`), as does `withSpanMetrics()`, and spans are metered once. The claim is process-global
+(`Symbol.for` keys on `globalThis`), so it also reaches a copy of this package installed separately from ADOT's.
+Neither the register hook nor `withSpanMetrics()` wraps a sampler that already records every span
+(`isRecordForcingSampler()`), such as ADOT's own. Releases published before host wiring (0.1.1 and earlier on
+npm) do not know the claim; see the [ADOT documentation](../docs/application-signals-span-metrics.md).
+
 ## Compatibility
 
 The extension records only into your existing metrics pipeline (it adds a metric *source*, never a

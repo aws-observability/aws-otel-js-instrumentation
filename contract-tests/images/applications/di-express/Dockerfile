@@ -4,14 +4,17 @@ FROM node:20-alpine
 # Set the working directory inside the container
 WORKDIR /di-express
 
-# Copy the relevant files
-COPY ./dist/$DISTRO /di-express
-COPY ./contract-tests/images/applications/di-express /di-express
-
+# The ADOT tarball and the CloudWatch plugin for OpenTelemetry tarball (ADOT depends on it), both
+# packed from this repository into dist/
 ARG DISTRO
+ARG PLUGIN
+
+# Copy the relevant files
+COPY ./dist/${DISTRO} ./dist/${PLUGIN} /di-express/
+COPY ./contract-tests/images/applications/di-express /di-express
 # Install dependencies
 RUN npm install
-RUN npm install ./${DISTRO}
+RUN npm install ./${PLUGIN} ./${DISTRO}
 
 # Expose the port the app runs on
 EXPOSE 8080

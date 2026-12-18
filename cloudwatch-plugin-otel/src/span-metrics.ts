@@ -8,6 +8,7 @@ import { SpanMetricsProcessor } from './span-metrics-processor';
 import * as holder from './internal/open-telemetry-holder';
 import { resolveEnvSamplerOrDefault } from './internal/env-sampler';
 import { normalizeSpanProcessors, TRACE_EXPORT_DISABLED_MESSAGE } from './internal/normalize-span-processors';
+import { HOST_MANAGED_MESSAGE, isAutoConfigurationDisabled, isRecordForcingSampler } from './internal/host-wiring';
 
 // Subset of the NodeSDK configuration this module reads/transforms. Declared structurally so the
 // module does not take a hard dependency on @opentelemetry/sdk-node (only Mode 2 users have it).
@@ -50,7 +51,11 @@ export function bind(meterProvider: MeterProvider): void {
  *   100% metrics masked the loss. Env-driven trace setups should use the zero-code register hook.
  *
  * On every non-abort path the sampler is wrapped to force-record: the explicit config.sampler, else
- * the OTEL_TRACES_SAMPLER(+_ARG) env sampler, else the SDK default.
+ * the OTEL_TRACES_SAMPLER(+_ARG) env sampler, else the SDK default. A sampler that already records
+ * every span (see isRecordForcingSampler) is not wrapped again.
+ *
+ * When a host distribution that bundles this package has claimed the wiring
+ * (disableAutoConfiguration), the config is returned unchanged.
  *
  * The input object is NEVER mutated: the transform operates on a shallow copy and returns it (a
  * frozen or sealed config is fine). On the abort path the original object is returned as-is.
@@ -58,6 +63,12 @@ export function bind(meterProvider: MeterProvider): void {
  * owns it).
  */
 export function withSpanMetrics<T extends NodeSdkConfigLike>(config: T): T {
+  // A host distribution that bundles this package already registered the processor and wrapped the
+  // sampler: return the config unchanged rather than adding a second processor.
+  if (isAutoConfigurationDisabled()) {
+    diag.info(HOST_MANAGED_MESSAGE);
+    return config;
+  }
   // Guard FIRST, so the abort path is a complete no-op — even the sampler stays unwrapped
   // (force-recording spans that no processor consumes would only add overhead). Same truthiness the
   // normalizer and NodeSDK use, so null fields fall through like absent ones.
@@ -92,7 +103,7 @@ export function withSpanMetrics<T extends NodeSdkConfigLike>(config: T): T {
   // wrap it (rather than leaving it unset for the SDK to build) so this mode force-records in exactly
   // the same cases as zero-code, instead of relying on the SDK default happening to be AlwaysOn.
   const base = cfg.sampler ?? resolveEnvSamplerOrDefault();
-  cfg.sampler = AlwaysRecordSampler.create(base);
+  cfg.sampler = isRecordForcingSampler(base) ? base : AlwaysRecordSampler.create(base);
 
   // Shared resolution with the zero-code path — one implementation of NodeSDK's precedence, one set
   // of warnings. The env branch is unreachable here (the guard above returned already), so the

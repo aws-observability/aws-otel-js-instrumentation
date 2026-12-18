@@ -64,7 +64,15 @@ import {
   SimpleLogRecordProcessor,
 } from '@opentelemetry/sdk-logs';
 import { SEMRESATTRS_TELEMETRY_AUTO_VERSION } from '@opentelemetry/semantic-conventions';
-import { AlwaysRecordSampler } from './always-record-sampler';
+import { AlwaysRecordSampler, isRecordForcingSampler } from './always-record-sampler';
+import {
+  CLOUDWATCH_APM_MODE_CONFIG,
+  CloudWatchApmMode,
+  emitsApplicationSignalsMetrics,
+  emitsSpanMetrics,
+  resolveApmMode,
+} from './cloudwatch-apm-mode';
+import { createCloudWatchSpanMetricsProcessor } from './cloudwatch-span-metrics-wiring';
 import { AttributePropagatingSpanProcessorBuilder } from './attribute-propagating-span-processor-builder';
 import { AttributeRedactingSpanProcessor } from './attribute-redacting-span-processor';
 import { AwsBatchUnsampledSpanProcessor } from './aws-batch-unsampled-span-processor';
@@ -147,6 +155,12 @@ interface OtlpLogHeaderSetting {
  *
  *  You can control when these customizations are applied using the environment variable
  *  OTEL_AWS_APPLICATION_SIGNALS_ENABLED. This flag is disabled by default.
+ *
+ *  With Application Signals enabled (outside Lambda), CLOUDWATCH_APM_MODE selects which metrics are
+ *  emitted (see CloudWatchApmMode): `v1` (default) is the behavior above; `dual` adds the bundled
+ *  CloudWatch plugin span metrics through the OTLP metrics exporter; `v2` emits only those span
+ *  metrics and drops AwsSpanMetricsProcessor and the Application Signals metrics exporter. All modes
+ *  keep the record-forcing sampler and AwsMetricAttributesSpanExporter.
  */
 export class AwsOpentelemetryConfigurator {
   private resource: Resource;
@@ -380,6 +394,19 @@ export class AwsOpentelemetryConfigurator {
 
     spanProcessors.push(AttributePropagatingSpanProcessorBuilder.create().build());
 
+    const apmMode: CloudWatchApmMode = resolveApmMode();
+    const spanMetricsProcessor: SpanProcessor | undefined = emitsSpanMetrics(apmMode)
+      ? AwsOpentelemetryConfigurator.createSpanMetricsProcessor(apmMode)
+      : undefined;
+    if (!emitsApplicationSignalsMetrics(apmMode)) {
+      // v2: no AwsSpanMetricsProcessor and no Application Signals metrics exporter. resolveApmMode
+      // never returns v2 on Lambda, so the Lambda-only processors below are not needed here.
+      if (spanMetricsProcessor) {
+        spanProcessors.push(spanMetricsProcessor);
+      }
+      return;
+    }
+
     const applicationSignalsMetricExporter: PushMetricExporter =
       ApplicationSignalsExporterProvider.Instance.createExporter();
     const periodicExportingMetricReader: PeriodicExportingMetricReader = new PeriodicExportingMetricReader({
@@ -418,6 +445,32 @@ export class AwsOpentelemetryConfigurator {
         ).build()
       );
     }
+
+    if (spanMetricsProcessor) {
+      spanProcessors.push(spanMetricsProcessor);
+    }
+  }
+
+  /**
+   * The CloudWatch plugin span metrics processor for dual and v2, or undefined. Not under an
+   * explicit OTEL_METRICS_EXPORTER=none: nothing would export the span metrics. (The plugin would
+   * then also not mark spans, as it marks only while it has a MeterProvider to record into.)
+   */
+  private static createSpanMetricsProcessor(apmMode: CloudWatchApmMode): SpanProcessor | undefined {
+    if (getEnabledMetricsExportersFromEnv().includes('none')) {
+      diag.warn(
+        `${CLOUDWATCH_APM_MODE_CONFIG}=${apmMode} but OTEL_METRICS_EXPORTER=none: span metrics are disabled. ` +
+          'Unset OTEL_METRICS_EXPORTER or set it to otlp.'
+      );
+      return undefined;
+    }
+    const processor = createCloudWatchSpanMetricsProcessor();
+    if (processor) {
+      diag.info(
+        'CloudWatch plugin span metrics enabled (traces.span.metrics.*), exported by the OTLP metrics exporter'
+      );
+    }
+    return processor;
   }
 
   /**
@@ -504,7 +557,8 @@ export class AwsOpentelemetryConfigurator {
   }
 
   static customizeSampler(sampler: Sampler): Sampler {
-    if (AwsOpentelemetryConfigurator.isApplicationSignalsEnabled()) {
+    // A sampler that already records every span is not wrapped again; that only adds a call per span.
+    if (AwsOpentelemetryConfigurator.isApplicationSignalsEnabled() && !isRecordForcingSampler(sampler)) {
       return AlwaysRecordSampler.create(sampler);
     }
     return sampler;
@@ -1334,11 +1388,19 @@ export function createAwsOtlpMetricExporter(requestedExporters?: string[]): Push
   }
 
   if (AwsOpentelemetryConfigurator.isApplicationSignalsEnabled()) {
-    diag.warn(
-      'Application Signals is enabled alongside a CloudWatch metrics OTLP endpoint. Application Signals ' +
-        'metrics continue to use their own pipeline; only metrics from OTEL_METRICS_EXPORTER=otlp are sent ' +
-        'to the CloudWatch metrics endpoint.'
-    );
+    const apmMode = resolveApmMode();
+    if (apmMode === CloudWatchApmMode.V1) {
+      diag.warn(
+        'Application Signals is enabled alongside a CloudWatch metrics OTLP endpoint. Application Signals ' +
+          'metrics continue to use their own pipeline; only metrics from OTEL_METRICS_EXPORTER=otlp are sent ' +
+          'to the CloudWatch metrics endpoint.'
+      );
+    } else {
+      diag.info(
+        `${CLOUDWATCH_APM_MODE_CONFIG}=${apmMode}: the span metrics and the other metrics from ` +
+          'OTEL_METRICS_EXPORTER=otlp are sent to the CloudWatch metrics OTLP endpoint.'
+      );
+    }
   }
 
   const compression = getMetricsCompressionFromEnv();

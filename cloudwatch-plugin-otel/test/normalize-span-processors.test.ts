@@ -1,11 +1,10 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Table-driven tests for the SHARED NodeSDK trace-output resolution (one implementation, both
-// wiring modes). Row numbers (R1-R6) and invariants (I2-I4) refer to the truth table in the module
+// Table-driven tests for the NodeSDK trace-output resolution behind withSpanMetrics. Row numbers (R1-R6) and invariants (I2-I4) refer to the truth table in the module
 // doc of src/internal/normalize-span-processors.ts and the consolidation plan:
 //   R1 spanProcessors non-empty | R2 spanProcessors empty (metrics-only) | R3 singular spanProcessor
-//   R4 traceExporter | R5 nothing truthy (env branch / abort) | R6 null == absent
+//   R4 traceExporter | R5 nothing truthy (no-op) | R6 null == absent
 //   I2 abort mutates nothing | I3 no danglers handed to NodeSDK | I4 exactly one warn per
 //   dropped/converted input.
 import * as assert from 'assert';
@@ -14,14 +13,12 @@ import { normalizeSpanProcessors, NormalizeConfig } from '../src/internal/normal
 // Sentinels standing in for real processors/exporters — the normalizer only moves references around.
 const OURS = { id: 'span-metrics' };
 const wrapped = (e: unknown) => ({ id: 'batch', exporter: e });
-const ENV = [{ id: 'env-batch' }];
 
 function deps(overrides: Partial<Parameters<typeof normalizeSpanProcessors>[1]> = {}) {
   const warnings: string[] = [];
   const d = {
     makeSpanMetricsProcessor: () => OURS,
     wrapExporter: wrapped,
-    envSpanProcessors: () => [...ENV],
     warn: (message: string) => warnings.push(message),
     ...overrides,
   };
@@ -165,42 +162,22 @@ describe('normalizeSpanProcessors (shared truth-table implementation)', () => {
     assert.strictEqual(cfg.traceExporter, exporter, 'exporter still on the config after a throw');
   });
 
-  // ---- R5: nothing truthy — env branch and abort contract ----
+  // ---- R5: nothing truthy — a no-op (withSpanMetrics returns before reaching it) ----
 
-  it('R5: falls back to env processors when nothing is configured (zero-code)', () => {
-    const cfg: NormalizeConfig = {};
-    const { d, warnings } = deps();
-    const out = normalizeSpanProcessors(cfg, d);
-    assert.deepStrictEqual(out, [...ENV, OURS]);
-    assert.strictEqual(warnings.length, 0);
-  });
-
-  it('R5+I2: an empty env-processor list (OTEL_TRACES_EXPORTER=none) aborts untouched', () => {
-    // Same rule as R2: trace export disabled means upstream registers no provider; adding only our
-    // processor would create one and change trace-context propagation downstream.
-    const cfg: NormalizeConfig = {};
-    const { d, warnings } = deps({ envSpanProcessors: () => [] });
-    const out = normalizeSpanProcessors(cfg, d);
-    assert.strictEqual(out, undefined);
-    assert.deepStrictEqual(Object.keys(cfg), [], 'I2: cfg untouched');
-    assert.strictEqual(warnings.length, 1);
-    assert.ok(warnings[0].includes('trace export is disabled'));
-  });
-
-  it('R5+I2: aborts without touching cfg when env processors cannot be resolved', () => {
+  it('R5+I2: returns undefined without touching cfg or constructing our processor', () => {
     let madeOurs = false;
     const cfg: NormalizeConfig = {};
-    const { d } = deps({
+    const { d, warnings } = deps({
       makeSpanMetricsProcessor: () => {
         madeOurs = true;
         return OURS;
       },
-      envSpanProcessors: () => undefined,
     });
     const out = normalizeSpanProcessors(cfg, d);
     assert.strictEqual(out, undefined);
     assert.deepStrictEqual(Object.keys(cfg), [], 'I2: cfg completely untouched');
-    assert.strictEqual(madeOurs, false, 'our processor must not be constructed on the abort path');
+    assert.strictEqual(madeOurs, false, 'our processor must not be constructed');
+    assert.strictEqual(warnings.length, 0);
   });
 
   // ---- R6: null == absent (never a disable signal, never a crash) ----
@@ -213,10 +190,10 @@ describe('normalizeSpanProcessors (shared truth-table implementation)', () => {
     assert.deepStrictEqual(out, [wrapped(exporter), OURS]);
   });
 
-  it('R6: all-null config behaves exactly like an empty config (env branch)', () => {
+  it('R6: all-null config behaves exactly like an empty config (no-op)', () => {
     const cfg: NormalizeConfig = { spanProcessors: null, spanProcessor: null, traceExporter: null };
     const { d } = deps();
-    const out = normalizeSpanProcessors(cfg, d);
-    assert.deepStrictEqual(out, [...ENV, OURS]);
+    assert.strictEqual(normalizeSpanProcessors(cfg, d), undefined);
+    assert.deepStrictEqual(cfg, { spanProcessors: null, spanProcessor: null, traceExporter: null });
   });
 });

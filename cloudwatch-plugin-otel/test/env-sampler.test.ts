@@ -3,18 +3,28 @@
 
 import * as assert from 'assert';
 import {
-  AlwaysOffSampler,
-  AlwaysOnSampler,
-  ParentBasedSampler,
-  TraceIdRatioBasedSampler,
-} from '@opentelemetry/sdk-trace-base';
-import {
   defaultSampler,
   envNumber,
   envString,
   resolveEnvSampler,
   resolveEnvSamplerOrDefault,
 } from '../src/internal/env-sampler';
+import { loadTraceSdk, resetTraceSdkForTest } from '../src/internal/resolve';
+import { expectedTraceSdk } from './test-utils';
+
+// The samplers are built from the trace SDK the app's sdk-node uses (sdk-trace-base 2.x or
+// sdk-trace 3.x), so they are checked against that SDK's classes, taken straight from the package
+// (not through the loader under test).
+const expected = expectedTraceSdk();
+const { AlwaysOffSampler, AlwaysOnSampler, ParentBasedSampler, TraceIdRatioBasedSampler } = expected.module;
+
+describe('env-sampler trace SDK', () => {
+  it("builds samplers from the trace SDK of the app's sdk-node", () => {
+    resetTraceSdkForTest();
+    assert.strictEqual(loadTraceSdk().name, expected.name);
+    assert.strictEqual(loadTraceSdk().AlwaysOnSampler, AlwaysOnSampler);
+  });
+});
 
 // Sets an arbitrary env var (or unsets it when value is undefined), runs fn, and restores.
 function withVar(name: string, value: string | undefined, fn: () => void): void {

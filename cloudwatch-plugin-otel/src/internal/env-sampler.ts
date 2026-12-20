@@ -1,14 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { diag } from '@opentelemetry/api';
-import {
-  AlwaysOffSampler,
-  AlwaysOnSampler,
-  ParentBasedSampler,
-  Sampler,
-  TraceIdRatioBasedSampler,
-} from '@opentelemetry/sdk-trace-base';
+import { notice } from './report';
+import type { SamplerLike as Sampler } from './trace-types';
+import { loadTraceSdk } from './resolve';
 
 /*
  * Why this file exists (deliberately a small, self-contained copy of OpenTelemetry behavior):
@@ -28,11 +23,11 @@ import {
  *      creation and post-construction replacement races with instrumentation that creates tracers
  *      during SDK start.
  *
- * So we mirror the OpenTelemetry env-sampler mapping using only PUBLIC sampler classes. The env
+ * So we mirror the OpenTelemetry env-sampler mapping using only PUBLIC sampler classes, taken from
+ * the trace SDK the app's sdk-node uses (see loadTraceSdk), so the samplers are the SDK's own. The env
  * parsing (envString/envNumber below) is inlined rather than imported from `@opentelemetry/core`'s
- * getStringFromEnv/getNumberFromEnv: core is not a declared dependency of this package (it is only
- * present transitively via sdk-trace-base, at a version whose helper signatures we cannot pin), so
- * importing it would break a standalone install. The parsing here matches core's behavior — blank or
+ * getStringFromEnv/getNumberFromEnv: core is not a declared dependency of this package, so importing
+ * it would break a standalone install. The parsing here matches core's behavior — blank or
  * whitespace-only is treated as unset; a numeric value is Number()-parsed, with NaN treated as unset.
  * The mapping and the DEFAULT_RATIO/out-of-range fallback below are frozen by the OTel specification.
  *
@@ -70,13 +65,11 @@ const DEFAULT_RATIO = 1;
 function ratioFromEnv(): number {
   const ratio = envNumber('OTEL_TRACES_SAMPLER_ARG');
   if (ratio == null) {
-    diag.warn(`[span-metrics] OTEL_TRACES_SAMPLER_ARG is blank or invalid; defaulting to ${DEFAULT_RATIO}.`);
+    notice(`[span-metrics] OTEL_TRACES_SAMPLER_ARG is blank or invalid; defaulting to ${DEFAULT_RATIO}.`);
     return DEFAULT_RATIO;
   }
   if (ratio < 0 || ratio > 1) {
-    diag.warn(
-      `[span-metrics] OTEL_TRACES_SAMPLER_ARG=${ratio} is out of range [0..1]; defaulting to ${DEFAULT_RATIO}.`
-    );
+    notice(`[span-metrics] OTEL_TRACES_SAMPLER_ARG=${ratio} is out of range [0..1]; defaulting to ${DEFAULT_RATIO}.`);
     return DEFAULT_RATIO;
   }
   return ratio;
@@ -86,6 +79,7 @@ function ratioFromEnv(): number {
 // truth so callers don't each hard-code it; kept equal to the SDK default (verified: ParentBased
 // (AlwaysOn) in every supported sdk-node version, for both the unset and unknown-name cases).
 export function defaultSampler(): Sampler {
+  const { ParentBasedSampler, AlwaysOnSampler } = loadTraceSdk();
   return new ParentBasedSampler({ root: new AlwaysOnSampler() });
 }
 
@@ -99,6 +93,7 @@ export function resolveEnvSampler(): Sampler | undefined {
   if (name === undefined) {
     return undefined;
   }
+  const { AlwaysOffSampler, AlwaysOnSampler, ParentBasedSampler, TraceIdRatioBasedSampler } = loadTraceSdk();
   switch (name) {
     case 'always_on':
       return new AlwaysOnSampler();
@@ -113,7 +108,7 @@ export function resolveEnvSampler(): Sampler | undefined {
     case 'parentbased_traceidratio':
       return new ParentBasedSampler({ root: new TraceIdRatioBasedSampler(ratioFromEnv()) });
     default:
-      diag.warn(`[span-metrics] unknown OTEL_TRACES_SAMPLER value "${name}"; using the SDK default sampler.`);
+      notice(`[span-metrics] unknown OTEL_TRACES_SAMPLER value "${name}"; using the SDK default sampler.`);
       return undefined;
   }
 }

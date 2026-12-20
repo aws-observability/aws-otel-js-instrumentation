@@ -1,9 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// THE single implementation of NodeSDK trace-output resolution for this extension, used by BOTH
-// wiring modes: the zero-code register patch (CONFIG layout) and the public withSpanMetrics API.
-// Any behavior change here changes both modes — that is the point (the two previously drifted).
+// NodeSDK trace-output resolution for the public withSpanMetrics API. (The zero-code register does
+// not rewrite the config: it appends to the provider NodeSDK built, see ./attach.)
 //
 // NodeSDK derives span processors from its configuration with a TRUTHINESS precedence chain
 // (verified against sdk-node 0.203, 0.219, 0.221 — identical in all supported eras):
@@ -15,14 +14,13 @@
 //     sampled trace context is injected into outgoing requests. If this extension added a recording
 //     provider there, every outgoing request would start carrying sampled traceparent headers,
 //     flipping downstream services' sampling decisions fleet-wide. So when trace export is disabled
-//     (empty spanProcessors, or OTEL_TRACES_EXPORTER=none resolving to an empty env list) the
-//     extension ABORTS: warn, leave the config untouched, keep upstream propagation behavior
+//     (empty spanProcessors) the extension ABORTS: warn, leave the config untouched, keep upstream propagation behavior
 //     byte-identical. There is no metrics-without-trace-export mode.
 //   - Once spanProcessors is set, the losing fields (spanProcessor, traceExporter) are dead weight:
 //     NodeSDK ignores them. Every consumed or out-precedenced input is deleted, with a warning when
 //     the user's component is dropped rather than converted. (Deleting a dangling singular also
-//     prevents NodeSDK's own constructor-time deprecation warning — but only on the withSpanMetrics
-//     path, which runs before construction; on the register path NodeSDK has already warned.)
+//     prevents NodeSDK's own constructor-time deprecation warning, as withSpanMetrics runs before
+//     construction.)
 //
 // Extracted as a pure function (factories injected) so it is unit-testable without constructing a
 // real NodeSDK or a live backend.
@@ -37,30 +35,23 @@ export interface NormalizeConfig {
 export interface NormalizeDeps {
   // Our span-metrics processor to append.
   makeSpanMetricsProcessor: () => unknown;
-  // Wrap a lone traceExporter as NodeSDK would (BatchSpanProcessor from the SDK's own sdk-trace-base).
+  // Wrap a lone traceExporter as NodeSDK would (a BatchSpanProcessor from the app's trace SDK).
   wrapExporter: (exporter: unknown) => unknown;
-  // Span processors the SDK would build from the environment when nothing else is configured.
-  // Returns undefined when they cannot be resolved (abort, cfg untouched). An empty array
-  // (OTEL_TRACES_EXPORTER=none) also aborts: trace export is disabled, so span metrics stay off.
-  envSpanProcessors: () => unknown[] | undefined;
-  // Emits user-facing warnings (typically diag.warn). Kept injectable so tests can count calls.
+  // Emits user-facing warnings (diag.warn). Kept injectable so tests can count calls.
   warn: (message: string) => void;
 }
 
-// Single message for every trace-export-disabled abort (empty spanProcessors, or env resolving to
-// an empty list), so operators grep for one string regardless of which path triggered it.
+// Single message for every trace-export-disabled state (empty spanProcessors, or a started SDK with
+// no span processors), so operators grep for one string regardless of which path triggered it.
 export const TRACE_EXPORT_DISABLED_MESSAGE =
   '[span-metrics] trace export is disabled (no span processors resolved); span metrics are ' +
   'DISABLED so tracing behavior is unchanged. To enable span metrics, configure trace export: ' +
   "set OTEL_TRACES_EXPORTER to a real exporter (not 'none') or pass spanProcessors/traceExporter.";
 
 // Mutates `cfg` in place: sets cfg.spanProcessors to the resolved list (existing/derived + ours) and
-// removes every input the SDK would otherwise ignore. Returns the resolved list for convenience.
-//
-// Abort contract: when the env branch is reached and deps.envSpanProcessors() returns undefined,
-// this returns undefined WITHOUT touching cfg. Setting spanProcessors to just our processor there
-// would make NodeSDK skip its own env wiring and silently drop the user's span export; leaving cfg
-// untouched lets NodeSDK wire export upstream-style, and only the extension stays inert.
+// removes every input the SDK would otherwise ignore. Returns the resolved list, or undefined
+// (cfg untouched) when there is nothing to extend: trace export disabled, or no trace output
+// configured (withSpanMetrics returns before that case; NodeSDK would build export from env).
 export function normalizeSpanProcessors(cfg: NormalizeConfig, deps: NormalizeDeps): unknown[] | undefined {
   let processors: unknown[];
   if (cfg.spanProcessors) {
@@ -92,17 +83,8 @@ export function normalizeSpanProcessors(cfg: NormalizeConfig, deps: NormalizeDep
     delete cfg.traceExporter;
   } else {
     // R5/R6: nothing truthy configured (absent or null — null is not a disable signal in any era).
-    const envProcessors = deps.envSpanProcessors();
-    if (envProcessors === undefined) {
-      return undefined;
-    }
-    if (envProcessors.length === 0) {
-      // Same abort as R2: an empty env list (OTEL_TRACES_EXPORTER=none) means upstream registers no
-      // tracer provider; adding only our processor would create one and change propagation.
-      deps.warn(TRACE_EXPORT_DISABLED_MESSAGE);
-      return undefined;
-    }
-    processors = [...envProcessors];
+    // Setting spanProcessors to just ours would make NodeSDK skip its env wiring and drop export.
+    return undefined;
   }
   processors.push(deps.makeSpanMetricsProcessor());
   cfg.spanProcessors = processors;

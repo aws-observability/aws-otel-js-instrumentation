@@ -18,7 +18,11 @@
   "types": "build/src/index.d.ts",
   "exports": {
     ".": "./build/src/index.js",
-    "./register": "./build/src/register.js"
+    "./register": {
+      "require": "./build/src/register.js",
+      "module-sync": "./register.mjs",
+      "default": "./build/src/register.js"
+    }
   },
   "repository": "aws-observability/aws-otel-js-instrumentation",
   "scripts": {
@@ -94,12 +98,10 @@
   "peerDependencies": {
     "@opentelemetry/api": "^1.9.0"
   },
-  "dependencies": {
-    "@opentelemetry/sdk-trace-base": "^2.0.0"
-  },
   "files": [
     "build/src/**/*.js",
     "build/src/**/*.js.map",
-    "build/src/**/*.d.ts"
+    "build/src/**/*.d.ts",
+    "register.mjs"
   ]
 }

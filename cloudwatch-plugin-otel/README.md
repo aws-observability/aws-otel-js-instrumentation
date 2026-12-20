@@ -33,7 +33,7 @@ Two pieces:
 |---|---|---|
 | **Programmatic (`withSpanMetrics`)** | apps with a `NodeSDK` bootstrap file | wrap the NodeSDK config |
 | **Manual** | apps that hand-build `TracerProvider` | add the processor + sampler + `bind()` directly |
-| **Zero-code (`/register`)** | apps using `auto-instrumentations-node/register` | add one `--require` before it |
+| **Zero-code (`/register`)** | apps using `auto-instrumentations-node/register` | add one `--require` or `--import` before it |
 
 ### Programmatic (`withSpanMetrics`)
 
@@ -120,47 +120,82 @@ tracerProvider.register();
 
 ### Zero-code
 
-Load the extension's register hook **before** the upstream one:
+Load the extension's register hook **before** the upstream one, with the same flag the upstream
+hook uses:
 
 ```bash
+# CommonJS (any supported auto-instrumentations-node)
 node --require @aws/cloudwatch-plugin-otel/register \
      --require @opentelemetry/auto-instrumentations-node/register app.js
+
+# ESM (auto-instrumentations-node >= 0.82 loads its ESM entry with --import)
+node --import @aws/cloudwatch-plugin-otel/register \
+     --import @opentelemetry/auto-instrumentations-node/register app.mjs
 ```
+
+| Extension hook | How the SDK starts | Result |
+|---|---|---|
+| `--require` | `--require` upstream register | ✅ span metrics |
+| `--import` | `--import` upstream register | ✅ span metrics |
+| `--require` | `--import` upstream register | ✅ span metrics |
+| `--require` | an ESM app that imports the upstream register, or `NodeSDK`, itself | ✅ span metrics |
+| `--require` | your own ESM file loaded with `--import ./otel.mjs` that starts `NodeSDK` | ✅ span metrics |
+| `--require` | a CommonJS app that loads `sdk-node` >= 0.300 with `import()` (no `--import`) | load the extension with `--import` instead |
+
+Node.js runs every `--require` module before any `--import` module, so `--import` for the extension
+with `--require` for the SDK starts the SDK first: the extension then prints a warning and traces
+are unaffected. `sdk-node` >= 0.300 requires Node.js >= 22.15.
 
 Your sampling config (`OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`) is honored and wrapped
 automatically. If your metric export interval is short, ensure
 `OTEL_METRIC_EXPORT_TIMEOUT` <= `OTEL_METRIC_EXPORT_INTERVAL` (an SDK constraint).
+
+## Diagnostics
+
+When the extension cannot attach (OpenTelemetry cannot be resolved, an `sdk-node` release it does
+not support, the SDK started before it, no trace SDK found for `withSpanMetrics`, no
+`MeterProvider` because `OTEL_METRICS_EXPORTER` is unset on `sdk-node` 0.203-0.208), it prints one
+line to stderr and the process and its traces continue unchanged. Set `OTEL_LOG_LEVEL=error` (or `none`)
+to silence these lines. Configurations you chose (`OTEL_TRACES_EXPORTER=none`,
+`OTEL_METRICS_EXPORTER=none`, a `withSpanMetrics` config without trace output) are reported only
+through the OpenTelemetry diagnostic logger: trace export turned off and a config without trace
+output at warn level, `OTEL_METRICS_EXPORTER=none` at info level. The `OTEL_METRICS_EXPORTER=none` line and
+`[span-metrics] active ...` appear when that logger prints info, for example with
+`OTEL_LOG_LEVEL=info`, or under the AWS Distro for OpenTelemetry, whose default logger prints info
+lines to stdout.
 
 ## Compatibility
 
 The extension records only into your existing metrics pipeline (it adds a metric *source*, never a
 new exporter or route) and keeps your sampling configuration unchanged.
 
-The table below reflects results **verified by the extension's unit + contract suites run
-end-to-end** (all modes, real instrumentation → OTLP → collector).
+The versions below are verified end-to-end (all modes, real instrumentation → OTLP → collector) by
+an install matrix of the packed package; CI also runs the contract suite against 0.203, the pinned
+0.22x and the latest release.
 
-All three modes are verified end-to-end across the full range **`@opentelemetry/sdk-node` 0.203 →
-0.221** (with matching `sdk-trace-base`/`sdk-metrics` 2.0 → 2.10 and `api` ^1.9). This spans both
-NodeSDK internal layouts (the pre-0.220 instance-field shape and the 0.220+ `start()`-local shape).
-
-| `@opentelemetry/sdk-node` | matching `sdk-trace-base` / `sdk-metrics` | Programmatic & Manual | Zero-code (`/register`) |
-|---|---|---|---|
-| 0.203 (FIELD-layout floor) | 2.0.1 | ✅ Verified | ✅ Verified |
-| 0.219 (FIELD-layout ceiling) | 2.8.0 | ✅ Verified | ✅ Verified |
-| 0.220 (CONFIG-layout floor) | 2.9.0 | ✅ Verified | ✅ Verified |
-| 0.221 (CONFIG-layout ceiling) | 2.10.0 | ✅ Verified | ✅ Verified |
+| `@opentelemetry/sdk-node` | `auto-instrumentations-node` | Programmatic & Manual | Zero-code `--require` | Zero-code `--import` |
+|---|---|---|---|---|
+| 0.203 | 0.62 | ✅ Verified | ✅ Verified | ✅ Verified |
+| 0.219 | 0.77 | ✅ Verified | ✅ Verified | ✅ Verified |
+| 0.221 | 0.79 | ✅ Verified | ✅ Verified | ✅ Verified |
+| 0.300 (Node.js >= 22.15) | 0.82 | ✅ Verified | ✅ Verified | ✅ Verified |
+| 0.302 (Node.js >= 22.15) | 0.84 | ✅ Verified | ✅ Verified | ✅ Verified |
 
 **Guidance:**
 
 - **Programmatic and Manual modes** use only public OpenTelemetry SDK API. Peer requirement:
-  `@opentelemetry/api` `^1.9.0` and `@opentelemetry/sdk-trace-base` `^2.0.0`.
-- **Zero-code mode** patches non-public `NodeSDK` internals, so it does not rely on a version number.
-  At startup it **detects the NodeSDK internal layout** (the two known shapes above) to choose how to
-  inject, and **after `start()` verifies the extension actually took effect** (processor attached +
-  MeterProvider bound). If it encounters an unrecognized layout, or the self-check shows the extension
-  is inert, it **fails safe** — it disables itself and logs a warning rather than mis-wiring your
-  pipeline; traces and metrics continue with upstream behavior. This self-adapts to new `sdk-node`
-  releases that keep a known shape, without a version-allowlist bump.
+  `@opentelemetry/api` `^1.9.0`. The extension uses your app's trace SDK
+  (`@opentelemetry/sdk-trace-base` 2.x or `@opentelemetry/sdk-trace` 3.x) and does not install its own.
+  It finds your app's OpenTelemetry packages from the main script's directory first, then the
+  working directory, then its own location, so it also works when installed outside your app's
+  `node_modules` (for example in a Lambda layer, or a pnpm workspace with `hoist=false`).
+- **Zero-code mode** patches the `sdk-node` that starts the SDK: the copy next to the
+  `auto-instrumentations-node` (or AWS Distro) register named by `--require`/`--import` or
+  `NODE_OPTIONS`; else the copy your own preloaded bootstrap file (for example `--require ./otel.cjs`)
+  resolves; else the copy found from the extension's own location, then from the working directory
+  and the main script's directory. It relies on non-public `NodeSDK` internals. If a future `sdk-node` release changes
+  them, the extension prints a warning, disables itself, and leaves traces and metrics on upstream
+  behavior rather than mis-wiring your pipeline.
 
 ## Development
 

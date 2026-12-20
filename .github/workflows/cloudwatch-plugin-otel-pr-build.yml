@@ -66,11 +66,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # pinned    = the versions the module declares (currently sdk-node 0.220+, the CONFIG layout)
-        # latest    = newest published release (CONFIG-layout ceiling)
-        # field-floor = the oldest supported sdk-node (0.203), which uses the pre-0.220 FIELD layout.
-        #   Without this leg CI would only ever exercise the CONFIG injection path; FIELD (most versions
-        #   released in the past year, and what many live deployments still run) would be untested.
+        # pinned      = the versions the module's devDependencies declare (sdk-node 0.22x)
+        # latest      = newest published release (sdk-node >= 0.300: separate ESM build, Node >= 22.15)
+        # field-floor = the oldest supported sdk-node (0.203, with sdk-trace-base 2.0), whose tracer
+        #   provider class and config handling predate 0.220
         channel: [pinned, latest, field-floor]
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -82,13 +81,17 @@ jobs:
           dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
-          node-version: "18"
+          # sdk-node >= 0.300 declares Node >= 22.15; the ESM (--import) and mixed modes need it.
+          node-version: ${{ matrix.channel == 'latest' && '22' || '18' }}
       - name: Install dependencies
         run: npm ci --workspaces=false
       - name: Bump to latest OTel (latest channel only)
         if: matrix.channel == 'latest'
+        # --legacy-peer-deps: the tests and contract apps import sdk-trace-base/sdk-trace-node 2.x
+        # (peer api < 1.10) while the latest SDK requires api 1.10; this holds even without bumping
+        # them. The plugin itself has no sdk-trace-base dependency (see the packed-consumer step).
         run: |
-          npm install --workspaces=false --no-audit --no-fund --save-dev \
+          npm install --workspaces=false --no-audit --no-fund --legacy-peer-deps --save-dev \
             @opentelemetry/api@latest \
             @opentelemetry/sdk-node@latest \
             @opentelemetry/auto-instrumentations-node@latest \
@@ -96,9 +99,9 @@ jobs:
             @opentelemetry/sdk-trace-node@latest \
             @opentelemetry/sdk-metrics@latest \
             @opentelemetry/resources@latest
-      - name: Pin FIELD-layout floor (field-floor channel only)
+      - name: Pin the oldest supported sdk-node (field-floor channel only)
         if: matrix.channel == 'field-floor'
-        # sdk-node 0.203.0 is the FIELD-layout floor; the 2.0.1 SDK packages and
+        # sdk-node 0.203.0 is the oldest supported version; the 2.0.1 SDK packages and
         # auto-instrumentations-node 0.62.0 are the set that pairs with it (0.62.0 declares sdk-node
         # ^0.203.0). api stays at the module's declared ^1.9 (a single shared copy is required).
         run: |
@@ -125,3 +128,74 @@ jobs:
             docker pull confluentinc/cp-kafka:7.7.1
       - name: Unit + contract suites (all modes and families)
         run: npm exec --workspaces=false -- ts-mocha --timeout 300000 -p tsconfig.json 'test/**/*.test.ts' 'contract-tests/**/*.test.ts'
+      - name: Packed-consumer smoke (latest channel only)
+        if: matrix.channel == 'latest'
+        # What users install: a dependency tree with no invalid or missing peers; published types that
+        # compile without skipLibCheck against the real trace SDK's classes (they must not need a trace
+        # SDK package themselves); withSpanMetrics wiring exactly one span-metrics processor; `--import`
+        # resolving through `exports`; and esbuild bundles (cjs, esm, and esm with the createRequire
+        # banner) run outside any node_modules: withSpanMetrics wired with nothing on stderr (cjs, and
+        # esm with the banner), the register without crashing (all three).
+        run: |
+          npm pack --workspaces=false --pack-destination "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/consumer" && cd "$RUNNER_TEMP/consumer"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "$RUNNER_TEMP"/aws-cloudwatch-plugin-otel-*.tgz \
+            @opentelemetry/api@latest @opentelemetry/sdk-node@latest @opentelemetry/sdk-trace@latest \
+            @opentelemetry/auto-instrumentations-node@latest typescript@5 @types/node@22 esbuild@0
+          npm ls --all > /dev/null
+          cat > consumer.ts <<'TS'
+          import * as register from '@aws/cloudwatch-plugin-otel/register';
+          import { AlwaysRecordSampler, SpanMetricsProcessor, withSpanMetrics } from '@aws/cloudwatch-plugin-otel';
+          import { NodeSDK } from '@opentelemetry/sdk-node';
+          import {
+            BatchSpanProcessor, InMemorySpanExporter, Sampler, SpanProcessor, TraceIdRatioBasedSampler,
+          } from '@opentelemetry/sdk-trace';
+          const sampler: Sampler = AlwaysRecordSampler.create(new TraceIdRatioBasedSampler(0.5));
+          const processor: SpanProcessor = new SpanMetricsProcessor();
+          const wired: ConstructorParameters<typeof NodeSDK>[0][] = [
+            withSpanMetrics({ sampler, spanProcessors: [new BatchSpanProcessor({ exporter: new InMemorySpanExporter() })] }),
+            withSpanMetrics({ traceExporter: new InMemorySpanExporter() }),
+          ];
+          for (const config of wired) {
+            const ours = (config?.spanProcessors ?? []).filter(p => p instanceof SpanMetricsProcessor);
+            if (ours.length !== 1) throw new Error(`expected one span-metrics processor, got ${ours.length}`);
+            new NodeSDK(config);
+          }
+          new NodeSDK(withSpanMetrics({ spanProcessors: [processor] }));
+          void register; // a module, so the namespace import type-checks
+          console.log('CONSUMER_OK');
+          TS
+          npx tsc --strict --skipLibCheck false --types node --module node16 --moduleResolution node16 --outDir out consumer.ts
+          test "$(node out/consumer.js)" = CONSUMER_OK
+          out="$(node --import @aws/cloudwatch-plugin-otel/register -e 0 2>&1)"
+          test -z "$out" || { echo "unexpected output: $out"; exit 1; }
+          cat > prog.cjs <<'JS'
+          const { AlwaysRecordSampler, SpanMetricsProcessor, withSpanMetrics } = require('@aws/cloudwatch-plugin-otel');
+          const config = withSpanMetrics({ traceExporter: { export: (s, cb) => cb({ code: 0 }), shutdown: async () => {} } });
+          const ours = (config.spanProcessors || []).filter(p => p instanceof SpanMetricsProcessor);
+          if (ours.length !== 1) throw new Error(`expected one span-metrics processor, got ${ours.length}`);
+          if (!(config.sampler instanceof AlwaysRecordSampler)) throw new Error('sampler not wrapped');
+          console.log('BUNDLE_OK');
+          JS
+          echo "require('@aws/cloudwatch-plugin-otel/register');" > register.cjs
+          mkdir "$RUNNER_TEMP/bundles"
+          banner="import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);"
+          for entry in prog register; do
+            npx esbuild $entry.cjs --bundle --platform=node --format=cjs --outfile="$RUNNER_TEMP/bundles/$entry.cjs"
+            npx esbuild $entry.cjs --bundle --platform=node --format=esm --outfile="$RUNNER_TEMP/bundles/$entry.mjs"
+            npx esbuild $entry.cjs --bundle --platform=node --format=esm --banner:js="$banner" \
+              --outfile="$RUNNER_TEMP/bundles/$entry-banner.mjs"
+          done
+          cd "$RUNNER_TEMP/bundles"
+          # withSpanMetrics in a bundle, outside node_modules: wired, and nothing on stderr. (Without the
+          # createRequire banner an ESM bundle cannot load the trace SDK itself: it requires Node built-ins.)
+          for bundle in prog.cjs prog-banner.mjs; do
+            out="$(node "$bundle" 2>&1)" || { echo "$bundle: $out"; exit 1; }
+            test "$out" = BUNDLE_OK || { echo "$bundle: $out"; exit 1; }
+          done
+          # The register in a bundle, with no OpenTelemetry package to find: no crash, at most one line.
+          for bundle in register.cjs register.mjs register-banner.mjs; do
+            out="$(node "$bundle" 2>&1)" || { echo "$bundle: $out"; exit 1; }
+            test "$(printf '%s' "$out" | grep -c .)" -le 1 || { echo "$bundle: $out"; exit 1; }
+          done

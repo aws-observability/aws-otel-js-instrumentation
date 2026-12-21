@@ -160,16 +160,19 @@ describe('OTLPUdpSpanExporterTest', () => {
     }, 0);
   });
 
-  it('should handle serialization failure', () => {
-    // Make serializeRequest return null
+  it('should report failure when serialization returns nothing', done => {
+    // Make serializeRequest return undefined; the export must still complete with a result
     sinon.stub(ProtobufTraceSerializer, 'serializeRequest').returns(undefined);
     const callback = sinon.stub();
 
     otlpUdpSpanExporter.export(spans, callback);
 
-    expect(callback.notCalled).toBe(true);
-    expect(udpExporterMock.sendData.notCalled).toBe(true);
-    expect(diagErrorSpy.notCalled).toBe(true);
+    setTimeout(() => {
+      expect(callback.calledOnceWith({ code: ExportResultCode.FAILED })).toBe(true);
+      expect(udpExporterMock.sendData.notCalled).toBe(true);
+      expect(diagErrorSpy.notCalled).toBe(true);
+      done();
+    }, 0);
   });
 
   it('should handle errors during export', done => {

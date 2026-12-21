@@ -13,6 +13,12 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- fix: on Lambda, UDP span exports larger than the 65,507 byte datagram limit are split across datagrams instead of
+  being dropped with `EMSGSIZE`; a single oversized span has its longest string attributes truncated and is marked
+  with `aws.otel.udp.truncated`. Bursts of split datagrams beyond 64 KB are paced (about one datagram per ms) so the
+  receiving endpoint does not drop them, and in lite mode `TracerProvider.forceFlush()` now returns a promise that resolves once every datagram has
+  been sent. Also applies to `@aws/aws-distro-opentelemetry-exporter-xray-udp`
+  ([#TBD](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/TBD))
 - fix(emf): stop the CloudWatch EMF exporter sending a log batch twice, and losing events buffered while a batch is
   being sent. `CloudWatchLogsClient.sendLogEvent` left `this.eventBatch` pointing at the batch it was sending for the
   whole `PutLogEvents` call, so a `forceFlush()` in that window sent the same batch again and over-counted the

@@ -5,7 +5,13 @@ import { Attributes, AttributeValue, diag, SpanKind } from '@opentelemetry/api';
 import { defaultServiceName, Resource } from '@opentelemetry/resources';
 import { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import {
+  ATTR_DB_NAMESPACE,
+  ATTR_DB_OPERATION_NAME,
+  ATTR_DB_QUERY_TEXT,
+  ATTR_DB_SYSTEM_NAME,
   ATTR_HTTP_REQUEST_METHOD,
+  ATTR_NETWORK_PEER_ADDRESS,
+  ATTR_NETWORK_PEER_PORT,
   ATTR_URL_FULL,
   SEMATTRS_DB_CONNECTION_STRING,
   SEMATTRS_DB_NAME,
@@ -52,6 +58,8 @@ const _SERVER_PORT: string = 'server.port';
 // Alternatively, `import { AttributeNames } from '@opentelemetry/instrumentation-graphql/build/src/enums/AttributeNames';`
 //   AttributeNames.OPERATION_TYPE
 const _GRAPHQL_OPERATION_TYPE: string = 'graphql.operation.type';
+// Does not exist in the stable @opentelemetry/semantic-conventions entry point (incubating only)
+const _MESSAGING_OPERATION_TYPE: string = 'messaging.operation.type';
 // Special DEPENDENCY attribute value if GRAPHQL_OPERATION_TYPE attribute key is present.
 const GRAPHQL: string = 'graphql';
 
@@ -225,8 +233,8 @@ export class AwsMetricAttributeGenerator implements MetricAttributeGenerator {
    *
    * if the selected attributes are still producing the UnknownRemoteService or
    * UnknownRemoteOperation, `net.peer.name`, `net.peer.port`, `server.address`, `server.port`,
-   * `net.peer.sock.addr`, `net.peer.sock.port`, `http.url` and `url.full` will be used to derive
-   * the RemoteService. And `http.method`, `http.request.method`, `http.url` and `url.full` will be
+   * `net.peer.sock.addr`, `net.peer.sock.port`, `http.url`, `url.full`, `network.peer.address` and
+   * `network.peer.port` will be used to derive the RemoteService. And `http.method`, `http.request.method`, `http.url` and `url.full` will be
    * used to derive the RemoteOperation.
    */
   private static setRemoteServiceAndOperation(
@@ -253,11 +261,20 @@ export class AwsMetricAttributeGenerator implements MetricAttributeGenerator {
       );
       remoteOperation = AwsMetricAttributeGenerator.getRemoteOperation(span, SEMATTRS_RPC_METHOD);
     } else if (AwsSpanProcessingUtil.isDBSpan(span)) {
-      remoteService = AwsMetricAttributeGenerator.getRemoteService(span, SEMATTRS_DB_SYSTEM);
+      // Old semconv attributes take priority; new semconv attributes are only used when the old
+      // ones are absent, so spans emitting both (e.g. `/dup` stability opt-in) are unaffected.
+      remoteService = AwsMetricAttributeGenerator.getRemoteService(
+        span,
+        AwsMetricAttributeGenerator.getPresentKey(span, SEMATTRS_DB_SYSTEM, ATTR_DB_SYSTEM_NAME)
+      );
       if (AwsSpanProcessingUtil.isKeyPresent(span, SEMATTRS_DB_OPERATION)) {
         remoteOperation = AwsMetricAttributeGenerator.getRemoteOperation(span, SEMATTRS_DB_OPERATION);
-      } else {
+      } else if (AwsSpanProcessingUtil.isKeyPresent(span, SEMATTRS_DB_STATEMENT)) {
         remoteOperation = AwsMetricAttributeGenerator.getDBStatementRemoteOperation(span, SEMATTRS_DB_STATEMENT);
+      } else if (AwsSpanProcessingUtil.isKeyPresent(span, ATTR_DB_OPERATION_NAME)) {
+        remoteOperation = AwsMetricAttributeGenerator.getRemoteOperation(span, ATTR_DB_OPERATION_NAME);
+      } else {
+        remoteOperation = AwsMetricAttributeGenerator.getDBStatementRemoteOperation(span, ATTR_DB_QUERY_TEXT);
       }
     } else if (
       AwsSpanProcessingUtil.isKeyPresent(span, SEMATTRS_FAAS_INVOKED_NAME) ||
@@ -267,10 +284,14 @@ export class AwsMetricAttributeGenerator implements MetricAttributeGenerator {
       remoteOperation = AwsMetricAttributeGenerator.getRemoteOperation(span, SEMATTRS_FAAS_TRIGGER);
     } else if (
       AwsSpanProcessingUtil.isKeyPresent(span, SEMATTRS_MESSAGING_SYSTEM) ||
-      AwsSpanProcessingUtil.isKeyPresent(span, SEMATTRS_MESSAGING_OPERATION)
+      AwsSpanProcessingUtil.isKeyPresent(span, SEMATTRS_MESSAGING_OPERATION) ||
+      AwsSpanProcessingUtil.isKeyPresent(span, _MESSAGING_OPERATION_TYPE)
     ) {
       remoteService = AwsMetricAttributeGenerator.getRemoteService(span, SEMATTRS_MESSAGING_SYSTEM);
-      remoteOperation = AwsMetricAttributeGenerator.getRemoteOperation(span, SEMATTRS_MESSAGING_OPERATION);
+      remoteOperation = AwsMetricAttributeGenerator.getRemoteOperation(
+        span,
+        AwsMetricAttributeGenerator.getPresentKey(span, SEMATTRS_MESSAGING_OPERATION, _MESSAGING_OPERATION_TYPE)
+      );
     } else if (AwsSpanProcessingUtil.isKeyPresent(span, _GRAPHQL_OPERATION_TYPE)) {
       remoteService = GRAPHQL;
       remoteOperation = AwsMetricAttributeGenerator.getRemoteOperation(span, _GRAPHQL_OPERATION_TYPE);
@@ -397,6 +418,12 @@ export class AwsMetricAttributeGenerator implements MetricAttributeGenerator {
         }
       } catch (e: unknown) {
         diag.verbose(`invalid URL attribute: ${urlStr}`);
+      }
+    } else if (AwsSpanProcessingUtil.isKeyPresent(span, ATTR_NETWORK_PEER_ADDRESS)) {
+      remoteService = AwsMetricAttributeGenerator.getRemoteService(span, ATTR_NETWORK_PEER_ADDRESS);
+      if (AwsSpanProcessingUtil.isKeyPresent(span, ATTR_NETWORK_PEER_PORT)) {
+        const port: AttributeValue | undefined = span.attributes[ATTR_NETWORK_PEER_PORT];
+        remoteService += ':' + port;
       }
     } else {
       AwsMetricAttributeGenerator.logUnknownAttribute(AWS_ATTRIBUTE_KEYS.AWS_REMOTE_SERVICE, span);
@@ -700,12 +727,15 @@ export class AwsMetricAttributeGenerator implements MetricAttributeGenerator {
    *     ^[{db.name}|]?{address}[|{port}]?
    * </code>
    *
+   * {db.name} falls back to {@link ATTR_DB_NAMESPACE} when {@link SEMATTRS_DB_NAME} is absent.
+   *
    * <pre>
    * {address} attribute is retrieved in priority order:
    * - {@link _SERVER_ADDRESS},
    * - {@link SEMATTRS_NET_PEER_NAME},
    * - {@link _SERVER_SOCKET_ADDRESS}
    * - {@link SEMATTRS_DB_CONNECTION_STRING}-Hostname
+   * - {@link ATTR_NETWORK_PEER_ADDRESS}
    * </pre>
    *
    * <pre>
@@ -714,13 +744,15 @@ export class AwsMetricAttributeGenerator implements MetricAttributeGenerator {
    * - {@link SEMATTRS_NET_PEER_PORT},
    * - {@link _SERVER_SOCKET_PORT}
    * - {@link SEMATTRS_DB_CONNECTION_STRING}-Port
+   * - {@link ATTR_NETWORK_PEER_PORT}
    * </pre>
    *
    * If address is not present, neither RemoteResourceType nor RemoteResourceIdentifier will be
    * provided.
    */
   private static getDbConnection(span: ReadableSpan): string | undefined {
-    const dbName: AttributeValue | undefined = span.attributes[SEMATTRS_DB_NAME];
+    const dbName: AttributeValue | undefined =
+      span.attributes[AwsMetricAttributeGenerator.getPresentKey(span, SEMATTRS_DB_NAME, ATTR_DB_NAMESPACE)];
     let dbConnection: string | undefined;
 
     if (AwsSpanProcessingUtil.isKeyPresent(span, _SERVER_ADDRESS)) {
@@ -738,6 +770,10 @@ export class AwsMetricAttributeGenerator implements MetricAttributeGenerator {
     } else if (AwsSpanProcessingUtil.isKeyPresent(span, SEMATTRS_DB_CONNECTION_STRING)) {
       const connectionString: AttributeValue | undefined = span.attributes[SEMATTRS_DB_CONNECTION_STRING];
       dbConnection = AwsMetricAttributeGenerator.buildDbConnectionString(connectionString);
+    } else if (AwsSpanProcessingUtil.isKeyPresent(span, ATTR_NETWORK_PEER_ADDRESS)) {
+      const networkPeerAddress: AttributeValue | undefined = span.attributes[ATTR_NETWORK_PEER_ADDRESS];
+      const networkPeerPort: AttributeValue | undefined = span.attributes[ATTR_NETWORK_PEER_PORT];
+      dbConnection = AwsMetricAttributeGenerator.buildDbConnection(networkPeerAddress, networkPeerPort);
     }
 
     // return empty resource identifier if db server is not found
@@ -848,6 +884,17 @@ export class AwsMetricAttributeGenerator implements MetricAttributeGenerator {
       remoteService = AwsSpanProcessingUtil.UNKNOWN_REMOTE_SERVICE;
     }
     return remoteService;
+  }
+
+  /**
+   * Returns `oldKey` if it is present on the span, otherwise `newKey` if present, otherwise `oldKey`.
+   * Used to prefer old semantic convention attributes while falling back to their new equivalents.
+   */
+  private static getPresentKey(span: ReadableSpan, oldKey: string, newKey: string): string {
+    if (!AwsSpanProcessingUtil.isKeyPresent(span, oldKey) && AwsSpanProcessingUtil.isKeyPresent(span, newKey)) {
+      return newKey;
+    }
+    return oldKey;
   }
 
   private static getRemoteOperation(span: ReadableSpan, remoteOperationKey: string): string {

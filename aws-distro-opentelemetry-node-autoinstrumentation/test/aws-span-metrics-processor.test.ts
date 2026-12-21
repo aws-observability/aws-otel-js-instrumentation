@@ -19,7 +19,7 @@ import { hrTimeDuration } from '@opentelemetry/core';
 import { resourceFromAttributes, emptyResource, Resource } from '@opentelemetry/resources';
 import { MeterProvider } from '@opentelemetry/sdk-metrics';
 import { ReadableSpan, Span } from '@opentelemetry/sdk-trace-base';
-import { SEMATTRS_HTTP_STATUS_CODE } from '@opentelemetry/semantic-conventions';
+import { ATTR_HTTP_RESPONSE_STATUS_CODE, SEMATTRS_HTTP_STATUS_CODE } from '@opentelemetry/semantic-conventions';
 import expect from 'expect';
 import * as sinon from 'sinon';
 import { AWS_ATTRIBUTE_KEYS } from '../src/aws-attribute-keys';
@@ -385,6 +385,36 @@ describe('AwsSpanMetricsProcessorTest', () => {
     validateMetricsGeneratedForHttpStatusCode(600, ExpectedStatusMetric.NEITHER);
   });
 
+  it('testOnEndMetricsGenerationWithNewSemconvStatusCodes', () => {
+    // Invalid HTTP status codes
+    validateMetricsGeneratedForHttpStatusCode(undefined, ExpectedStatusMetric.NEITHER, ATTR_HTTP_RESPONSE_STATUS_CODE);
+
+    // Valid HTTP status codes
+    validateMetricsGeneratedForHttpStatusCode(200, ExpectedStatusMetric.NEITHER, ATTR_HTTP_RESPONSE_STATUS_CODE);
+    validateMetricsGeneratedForHttpStatusCode(399, ExpectedStatusMetric.NEITHER, ATTR_HTTP_RESPONSE_STATUS_CODE);
+    validateMetricsGeneratedForHttpStatusCode(400, ExpectedStatusMetric.ERROR, ATTR_HTTP_RESPONSE_STATUS_CODE);
+    validateMetricsGeneratedForHttpStatusCode(499, ExpectedStatusMetric.ERROR, ATTR_HTTP_RESPONSE_STATUS_CODE);
+    validateMetricsGeneratedForHttpStatusCode(500, ExpectedStatusMetric.FAULT, ATTR_HTTP_RESPONSE_STATUS_CODE);
+    validateMetricsGeneratedForHttpStatusCode(599, ExpectedStatusMetric.FAULT, ATTR_HTTP_RESPONSE_STATUS_CODE);
+    validateMetricsGeneratedForHttpStatusCode(600, ExpectedStatusMetric.NEITHER, ATTR_HTTP_RESPONSE_STATUS_CODE);
+  });
+
+  it('testOnEndMetricsGenerationWithOldAndNewSemconvStatusCodes', () => {
+    // Dup mode: old http.status_code takes priority over new http.response.status_code
+    const spanAttributes: Attributes = {
+      [SEMATTRS_HTTP_STATUS_CODE]: 200,
+      [ATTR_HTTP_RESPONSE_STATUS_CODE]: 500,
+    };
+    const readableSpanMock: ReadableSpan = buildReadableSpanMock(spanAttributes, SpanKind.PRODUCER, undefined, {
+      code: SpanStatusCode.UNSET,
+    });
+    const metricAttributesMap: AttributeMap = buildMetricAttributes(CONTAINS_ATTRIBUTES, readableSpanMock);
+    configureMocksForOnEnd(readableSpanMock, metricAttributesMap);
+
+    awsSpanMetricsProcessor.onEnd(readableSpanMock);
+    validateMetrics(metricAttributesMap, ExpectedStatusMetric.NEITHER);
+  });
+
   it('testOnEndMetricsGenerationWithStatusDataError', () => {
     // Empty Status and HTTP with Error Status
     validateMetricsGeneratedForStatusDataError(undefined, ExpectedStatusMetric.FAULT);
@@ -532,9 +562,10 @@ describe('AwsSpanMetricsProcessorTest', () => {
 
   function validateMetricsGeneratedForHttpStatusCode(
     httpStatusCode: number | undefined,
-    expectedStatusMetric: ExpectedStatusMetric
+    expectedStatusMetric: ExpectedStatusMetric,
+    statusCodeKey: string = SEMATTRS_HTTP_STATUS_CODE
   ): void {
-    const spanAttributes: Attributes = { [SEMATTRS_HTTP_STATUS_CODE]: httpStatusCode };
+    const spanAttributes: Attributes = { [statusCodeKey]: httpStatusCode };
     const readableSpanMock: ReadableSpan = buildReadableSpanMock(spanAttributes, SpanKind.PRODUCER, undefined, {
       code: SpanStatusCode.UNSET,
     });

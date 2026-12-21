@@ -13,6 +13,11 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- fix: support new semantic convention attributes as fallbacks in Application Signals metrics: errors/faults from
+  `http.response.status_code`; DB spans from `db.system.name`, `db.operation.name`, `db.query.text` and
+  `db.namespace`; messaging from `messaging.operation.type`; and `network.peer.address`/`network.peer.port` as the last
+  remote service and DB connection fallback. Old attributes keep priority when both are present
+  ([#TBD](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/TBD))
 - fix(emf): stop the CloudWatch EMF exporter sending a log batch twice, and losing events buffered while a batch is
   being sent. `CloudWatchLogsClient.sendLogEvent` left `this.eventBatch` pointing at the batch it was sending for the
   whole `PutLogEvents` call, so a `forceFlush()` in that window sent the same batch again and over-counted the

@@ -820,6 +820,98 @@ describe('AwsMetricAttributeGeneratorTest', () => {
     mockAttribute(SEMATTRS_HTTP_URL, undefined);
   });
 
+  // Validate new semantic conventions for DB spans (db.system.name, db.operation.name, db.query.text)
+  it('testNewSemconvDbRemoteAttributes', () => {
+    // db.system.name and db.operation.name only
+    mockAttribute('db.system.name', 'postgresql');
+    mockAttribute('db.operation.name', 'SELECT');
+    validateExpectedRemoteAttributes('postgresql', 'SELECT');
+    mockAttribute('db.operation.name', undefined);
+
+    // db.system.name and db.query.text only: SQL keyword parsing applies to db.query.text
+    mockAttribute('db.query.text', 'DROP VIEW my_view');
+    validateExpectedRemoteAttributes('postgresql', 'DROP VIEW');
+    mockAttribute('db.query.text', 'invalid SELECT statement');
+    validateExpectedRemoteAttributes('postgresql', UNKNOWN_REMOTE_OPERATION);
+
+    // db.operation.name takes precedence over db.query.text
+    mockAttribute('db.query.text', 'SELECT * FROM t');
+    mockAttribute('db.operation.name', 'DB operation');
+    validateExpectedRemoteAttributes('postgresql', 'DB operation');
+    mockAttribute('db.system.name', undefined);
+    mockAttribute('db.operation.name', undefined);
+
+    // db.query.text alone is enough to identify a DB span
+    validateExpectedRemoteAttributes(UNKNOWN_REMOTE_SERVICE, 'SELECT');
+    mockAttribute('db.query.text', undefined);
+
+    // Dup mode (old and new both present, with differing values): old semconv wins
+    mockAttribute(SEMATTRS_DB_SYSTEM, 'mssql');
+    mockAttribute('db.system.name', 'microsoft.sql_server');
+    mockAttribute(SEMATTRS_DB_OPERATION, 'old operation');
+    mockAttribute('db.operation.name', 'new operation');
+    validateExpectedRemoteAttributes('mssql', 'old operation');
+    mockAttribute(SEMATTRS_DB_OPERATION, undefined);
+    mockAttribute('db.operation.name', undefined);
+
+    // Dup mode: db.statement wins over db.query.text and db.operation.name
+    mockAttribute(SEMATTRS_DB_STATEMENT, 'SELECT * FROM t');
+    mockAttribute('db.query.text', 'DELETE FROM t');
+    mockAttribute('db.operation.name', 'new operation');
+    validateExpectedRemoteAttributes('mssql', 'SELECT');
+    mockAttribute(SEMATTRS_DB_SYSTEM, undefined);
+    mockAttribute('db.system.name', undefined);
+    mockAttribute(SEMATTRS_DB_STATEMENT, undefined);
+    mockAttribute('db.query.text', undefined);
+    mockAttribute('db.operation.name', undefined);
+  });
+
+  // Validate new semantic conventions for messaging spans (messaging.operation.type)
+  it('testNewSemconvMessagingRemoteAttributes', () => {
+    mockAttribute(SEMATTRS_MESSAGING_SYSTEM, 'kafka');
+    mockAttribute('messaging.operation.type', 'publish');
+    validateExpectedRemoteAttributes('kafka', 'publish');
+    mockAttribute(SEMATTRS_MESSAGING_SYSTEM, undefined);
+
+    // messaging.operation.type alone is enough to select the messaging branch
+    validateExpectedRemoteAttributes(UNKNOWN_REMOTE_SERVICE, 'publish');
+
+    // Dup mode: old messaging.operation wins
+    mockAttribute(SEMATTRS_MESSAGING_SYSTEM, 'kafka');
+    mockAttribute(SEMATTRS_MESSAGING_OPERATION, 'old operation');
+    mockAttribute('messaging.operation.type', 'publish');
+    validateExpectedRemoteAttributes('kafka', 'old operation');
+    mockAttribute(SEMATTRS_MESSAGING_SYSTEM, undefined);
+    mockAttribute(SEMATTRS_MESSAGING_OPERATION, undefined);
+    mockAttribute('messaging.operation.type', undefined);
+  });
+
+  // Validate network.peer.address / network.peer.port as the last generic RemoteService fallback
+  it('testNewSemconvNetworkPeerRemoteService', () => {
+    mockAttribute('network.peer.address', '10.0.0.1');
+    validateExpectedRemoteAttributes('10.0.0.1', UNKNOWN_REMOTE_OPERATION);
+    mockAttribute('network.peer.port', 8080);
+    validateExpectedRemoteAttributes('10.0.0.1:8080', UNKNOWN_REMOTE_OPERATION);
+
+    // Existing options keep priority over network.peer.*
+    mockAttribute(_SERVER_ADDRESS, 'server.example.com');
+    mockAttribute(_SERVER_PORT, 443);
+    validateExpectedRemoteAttributes('server.example.com:443', UNKNOWN_REMOTE_OPERATION);
+    mockAttribute(_SERVER_ADDRESS, undefined);
+    mockAttribute(_SERVER_PORT, undefined);
+
+    mockAttribute(SEMATTRS_NET_PEER_NAME, 'old-host.example.com');
+    validateExpectedRemoteAttributes('old-host.example.com', UNKNOWN_REMOTE_OPERATION);
+    mockAttribute(SEMATTRS_NET_PEER_NAME, undefined);
+
+    mockAttribute('url.full', 'http://www.example.com/path');
+    validateExpectedRemoteAttributes('www.example.com', '/path');
+    mockAttribute('url.full', undefined);
+
+    mockAttribute('network.peer.address', undefined);
+    mockAttribute('network.peer.port', undefined);
+  });
+
   // Validate behaviour of various combinations of DB attributes).
   it('testGetDBStatementRemoteOperation', () => {
     // Set all expected fields to a test string, we will overwrite them in descending order to test
@@ -1599,6 +1691,44 @@ describe('AwsMetricAttributeGeneratorTest', () => {
     validateRemoteResourceAttributes('DB::Connection', 'abc.com');
     mockAttribute(_SERVER_ADDRESS, undefined);
 
+    // Validate behaviour of new semconv db.namespace when db.name is absent, then remove it.
+    mockAttribute('db.namespace', 'db_namespace');
+    mockAttribute(_SERVER_ADDRESS, 'abc.com');
+    mockAttribute(_SERVER_PORT, 3306);
+    validateRemoteResourceAttributes('DB::Connection', 'db_namespace|abc.com|3306');
+
+    // Validate old db.name takes priority over new db.namespace (dup mode), then remove it.
+    mockAttribute(SEMATTRS_DB_NAME, 'db_name');
+    validateRemoteResourceAttributes('DB::Connection', 'db_name|abc.com|3306');
+    mockAttribute(SEMATTRS_DB_NAME, undefined);
+    mockAttribute('db.namespace', undefined);
+    mockAttribute(_SERVER_ADDRESS, undefined);
+    mockAttribute(_SERVER_PORT, undefined);
+
+    // Validate behaviour of network.peer.address and network.peer.port as the last fallback, then remove it.
+    mockAttribute('network.peer.address', '10.0.0.1');
+    mockAttribute('network.peer.port', 5432);
+    validateRemoteResourceAttributes('DB::Connection', '10.0.0.1|5432');
+    mockAttribute('db.namespace', 'db_namespace');
+    validateRemoteResourceAttributes('DB::Connection', 'db_namespace|10.0.0.1|5432');
+    mockAttribute('db.namespace', undefined);
+
+    // Validate existing address options keep priority over network.peer.address, then remove it.
+    mockAttribute(_SERVER_ADDRESS, 'abc.com');
+    validateRemoteResourceAttributes('DB::Connection', 'abc.com');
+    mockAttribute(_SERVER_ADDRESS, undefined);
+    mockAttribute(
+      SEMATTRS_DB_CONNECTION_STRING,
+      'mysql://test-apm.cluster-cnrw3s3ddo7n.us-east-1.rds.amazonaws.com:3306'
+    );
+    validateRemoteResourceAttributes(
+      'DB::Connection',
+      'test-apm.cluster-cnrw3s3ddo7n.us-east-1.rds.amazonaws.com|3306'
+    );
+    mockAttribute(SEMATTRS_DB_CONNECTION_STRING, undefined);
+    mockAttribute('network.peer.address', undefined);
+    mockAttribute('network.peer.port', undefined);
+
     // Validate behaviour of _SERVER_PORT exist, then remove it.
     mockAttribute(_SERVER_PORT, 3306);
     (spanDataMock as any).kind = SpanKind.CLIENT;
@@ -1890,6 +2020,18 @@ describe('AwsMetricAttributeGeneratorTest', () => {
       SERVICE_METRIC
     ];
     expect(actualAttributes[AWS_ATTRIBUTE_KEYS.AWS_REMOTE_DB_USER]).toBeUndefined();
+  });
+
+  it('testDBClientSpanWithNewSemconvOnlyRemoteResourceAttributes', () => {
+    mockAttribute('db.system.name', 'postgresql');
+    mockAttribute('db.namespace', 'db_namespace');
+    mockAttribute(_SERVER_ADDRESS, 'abc.com');
+    mockAttribute(_SERVER_PORT, 5432);
+    validateRemoteResourceAttributes('DB::Connection', 'db_namespace|abc.com|5432');
+    mockAttribute('db.system.name', undefined);
+    mockAttribute('db.namespace', undefined);
+    mockAttribute(_SERVER_ADDRESS, undefined);
+    mockAttribute(_SERVER_PORT, undefined);
   });
 
   it('testDbUserPresentAndIsDbSpanFalse', () => {

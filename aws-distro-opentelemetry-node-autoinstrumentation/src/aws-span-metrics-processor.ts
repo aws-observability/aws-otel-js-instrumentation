@@ -4,7 +4,7 @@
 import { AttributeValue, Attributes, Context, Histogram, SpanStatusCode } from '@opentelemetry/api';
 import { Resource } from '@opentelemetry/resources';
 import { ReadableSpan, Span, SpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { SEMATTRS_HTTP_STATUS_CODE } from '@opentelemetry/semantic-conventions';
+import { ATTR_HTTP_RESPONSE_STATUS_CODE, SEMATTRS_HTTP_STATUS_CODE } from '@opentelemetry/semantic-conventions';
 import { AttributeMap, MetricAttributeGenerator } from './metric-attribute-generator';
 import { AwsSpanProcessingUtil, ForceFlushFunction } from './aws-span-processing-util';
 import { AWS_ATTRIBUTE_KEYS } from './aws-attribute-keys';
@@ -106,6 +106,12 @@ export class AwsSpanMetricsProcessor implements SpanProcessor {
 
     if (typeof httpStatusCode !== 'number') {
       httpStatusCode = attributes[SEMATTRS_HTTP_STATUS_CODE];
+    }
+
+    // Fall back to the new semantic convention attribute (e.g. emitted by instrumentation-undici)
+    // only after the old attribute has been checked, to preserve existing behavior.
+    if (typeof httpStatusCode !== 'number') {
+      httpStatusCode = spanData.attributes[ATTR_HTTP_RESPONSE_STATUS_CODE];
     }
 
     if (

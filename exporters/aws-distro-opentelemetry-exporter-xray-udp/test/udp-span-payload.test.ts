@@ -12,6 +12,7 @@ import {
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
 import { ChildProcess, spawn } from 'child_process';
+import { readFileSync } from 'fs';
 import expect from 'expect';
 import * as sinon from 'sinon';
 import { AwsXrayUdpSpanExporter, UdpExporter } from '../src/aws-xray-udp-span-exporter';
@@ -643,36 +644,62 @@ describe('AwsXrayUdpSpanExporter - splitting', () => {
   });
 });
 
-// The listener runs in its own process, like the X-Ray daemon / Lambda UDP endpoint: one in this process
-// could not read while the exporter is sending, and the kernel would drop datagrams on its behalf.
+// The listener runs in its own process, like the X-Ray daemon / Lambda UDP endpoint. It only stores datagrams
+// while they arrive and hands them over when asked: writing each one to stdout as it arrived blocked the
+// listener on the pipe (stdout pipes are synchronous on Linux), and on a busy CI runner its socket buffer then
+// overflowed and the kernel dropped a datagram that the exporter had sent successfully.
 const LISTENER_SCRIPT = `
-  const socket = require('dgram').createSocket('udp4');
-  socket.on('message', message => process.stdout.write(message.toString('base64') + '\\n'));
-  socket.bind(0, '127.0.0.1', () => process.stdout.write('PORT ' + socket.address().port + '\\n'));
+  const socket = require('dgram').createSocket({ type: 'udp4', recvBufferSize: 4 * 1024 * 1024 });
+  const messages = [];
+  socket.on('message', message => messages.push(message));
+  socket.bind(0, '127.0.0.1', () => {
+    process.stdout.write('PORT ' + socket.address().port + ' ' + socket.getRecvBufferSize() + '\\n');
+  });
+  process.stdin.on('data', data => {
+    for (const command of data.toString().split('\\n')) {
+      if (command === 'COUNT') process.stdout.write('COUNT ' + messages.length + '\\n');
+      if (command === 'DUMP') {
+        for (const message of messages) process.stdout.write(message.toString('base64') + '\\n');
+        process.stdout.write('END\\n');
+      }
+    }
+  });
   process.stdin.on('end', () => socket.close());
-  process.stdin.resume();
 `;
+
+/** UDP datagrams the kernel dropped because a receive buffer was full (Linux only; undefined elsewhere). */
+function udpRcvbufErrors(): number | undefined {
+  try {
+    const lines = readFileSync('/proc/net/snmp', 'utf-8')
+      .split('\n')
+      .filter(line => line.startsWith('Udp: '));
+    const header = lines[0].split(/\s+/);
+    return Number(lines[1].split(/\s+/)[header.indexOf('RcvbufErrors')]);
+  } catch {
+    return undefined;
+  }
+}
 
 describe('UDP exporters - real socket', () => {
   let listener: ChildProcess;
-  let received: Buffer[];
   let port: number;
+  let receiveBuffer: number;
+  let lines: string[];
+  let lineWaiters: (() => void)[];
 
   beforeEach(async () => {
-    received = [];
+    lines = [];
+    lineWaiters = [];
     listener = spawn(process.execPath, ['-e', LISTENER_SCRIPT], { stdio: ['pipe', 'pipe', 'inherit'] });
-    port = await new Promise<number>(resolve => {
-      let pending = '';
-      listener.stdout!.on('data', (chunk: Buffer) => {
-        pending += chunk.toString('utf-8');
-        const lines = pending.split('\n');
-        pending = lines.pop()!;
-        for (const line of lines) {
-          if (line.startsWith('PORT ')) resolve(Number(line.slice(5)));
-          else received.push(Buffer.from(line, 'base64'));
-        }
-      });
+    let pending = '';
+    listener.stdout!.on('data', (chunk: Buffer) => {
+      pending += chunk.toString('utf-8');
+      const parts = pending.split('\n');
+      pending = parts.pop()!;
+      lines.push(...parts);
+      lineWaiters.splice(0).forEach(wake => wake());
     });
+    [port, receiveBuffer] = (await nextLine()).split(' ').slice(1).map(Number);
   });
   afterEach(() => {
     listener.stdin!.end();
@@ -680,27 +707,84 @@ describe('UDP exporters - real socket', () => {
     sinon.restore();
   });
 
-  function receivedSpans(): DecodedSpan[] {
-    return received.flatMap(message => {
+  async function nextLine(): Promise<string> {
+    while (lines.length === 0) await new Promise<void>(resolve => lineWaiters.push(resolve));
+    return lines.shift()!;
+  }
+
+  /** Wait until no new datagram has arrived for 100 ms (or 5 s overall), then return everything received. */
+  async function receivedDatagrams(): Promise<Buffer[]> {
+    let last = -1;
+    let stableSince = Date.now();
+    for (const start = Date.now(); Date.now() - start < 5_000; ) {
+      listener.stdin!.write('COUNT\n');
+      const count = Number((await nextLine()).slice('COUNT '.length));
+      if (count !== last) {
+        last = count;
+        stableSince = Date.now();
+      } else if (Date.now() - stableSince >= 100) {
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    listener.stdin!.write('DUMP\n');
+    const datagrams: Buffer[] = [];
+    for (let line = await nextLine(); line !== 'END'; line = await nextLine())
+      datagrams.push(Buffer.from(line, 'base64'));
+    return datagrams;
+  }
+
+  function spansIn(datagrams: Buffer[]): DecodedSpan[] {
+    return datagrams.flatMap(message => {
       const text = message.toString('utf-8');
       expect(text.startsWith(PROTOCOL_HEADER)).toBe(true);
       return decodeSpans(Buffer.from(text.slice(PROTOCOL_HEADER.length + 3), 'base64'));
     });
   }
 
-  async function waitForReceived(count: number): Promise<void> {
-    for (let i = 0; i < 200 && receivedSpans().length < count; i++) await new Promise(r => setTimeout(r, 10));
+  /** Count the datagrams the exporter's socket handed to the OS without error. */
+  function countSends(socket: any): { sent: number } {
+    const counter = { sent: 0 };
+    const send = socket.send.bind(socket);
+    const wrapped = new WeakSet<object>();
+    socket.send = (...args: any[]) => {
+      const callback = args[args.length - 1];
+      // An unbound socket binds first and then re-invokes send() with the same callback: count it once
+      if (!wrapped.has(callback)) {
+        const counted = (err: Error | null, ...rest: unknown[]) => {
+          if (!err) counter.sent++;
+          callback(err, ...rest);
+        };
+        wrapped.add(counted);
+        args[args.length - 1] = counted;
+      }
+      return send(...args);
+    };
+    return counter;
+  }
+
+  /** Assert every datagram that was sent arrived, explaining a receive-side kernel drop if one did not. */
+  function expectAllArrived(datagrams: Buffer[], sent: number, rcvbufErrorsBefore: number | undefined): void {
+    const after = udpRcvbufErrors();
+    const dropped = rcvbufErrorsBefore === undefined || after === undefined ? 'unknown' : after - rcvbufErrorsBefore;
+    const context = `kernel receive-buffer drops: ${dropped}, listener receive buffer: ${receiveBuffer} bytes`;
+    expect(`${datagrams.length} of ${sent} datagrams received (${context})`).toBe(
+      `${sent} of ${sent} datagrams received (${context})`
+    );
   }
 
   it('full mode delivers every span of a 200 x 6KB batch', async () => {
     const exporter = new AwsXrayUdpSpanExporter(`127.0.0.1:${port}`, PREFIX);
+    const sends = countSends((exporter as any)._udpExporter._socket);
+    const rcvbufErrors = udpRcvbufErrors();
     const result = await new Promise<ExportResult>(resolve =>
       exporter.export([...makeSpans(Array(200).fill(6_000)), ...makeSpans([200_000])], resolve)
     );
     expect(result.code).toBe(ExportResultCode.SUCCESS);
-    await waitForReceived(201);
-    expect(receivedSpans().length).toBe(201);
-    for (const message of received) expect(message.length).toBeLessThanOrEqual(MAX_UDP_DATAGRAM_SIZE);
+    const datagrams = await receivedDatagrams();
+    expectAllArrived(datagrams, sends.sent, rcvbufErrors);
+    expect(spansIn(datagrams).length).toBe(201);
+    for (const message of datagrams) expect(message.length).toBeLessThanOrEqual(MAX_UDP_DATAGRAM_SIZE);
     await exporter.shutdown();
   });
 });

@@ -6,6 +6,9 @@ import type { InstrumentationScope } from '@opentelemetry/core';
 import type { ReadableSpan, Span } from '@opentelemetry/sdk-trace-base';
 
 import {
+  ATTR_DB_OPERATION_NAME,
+  ATTR_DB_QUERY_TEXT,
+  ATTR_DB_SYSTEM_NAME,
   ATTR_HTTP_REQUEST_METHOD,
   ATTR_URL_FULL,
   ATTR_URL_PATH,
@@ -24,6 +27,9 @@ import { AWS_ATTRIBUTE_KEYS } from './aws-attribute-keys';
 import { AWS_LAMBDA_FUNCTION_NAME_CONFIG, isLambdaEnvironment } from './aws-opentelemetry-configurator';
 import * as SQL_DIALECT_KEYWORDS_JSON from './configuration/sql_dialect_keywords.json';
 import { Mutable } from './utils';
+
+// Does not exist in the stable @opentelemetry/semantic-conventions entry point (incubating only)
+const _MESSAGING_OPERATION_TYPE: string = 'messaging.operation.type';
 
 export type ForceFlushFunction = (options?: any) => Promise<void>;
 
@@ -279,7 +285,7 @@ export class AwsSpanProcessingUtil {
   }
 
   static isConsumerProcessSpan(spanData: ReadableSpan): boolean {
-    const messagingOperation: AttributeValue | undefined = spanData.attributes[SEMATTRS_MESSAGING_OPERATION];
+    const messagingOperation: AttributeValue | undefined = AwsSpanProcessingUtil.getMessagingOperation(spanData);
     if (messagingOperation === undefined) {
       return false;
     }
@@ -313,7 +319,7 @@ export class AwsSpanProcessingUtil {
   private static isSqsReceiveMessageConsumerSpan(spanData: ReadableSpan): boolean {
     const spanName: string = spanData.name;
     const spanKind: SpanKind = spanData.kind;
-    const messagingOperation: AttributeValue | undefined = spanData.attributes[SEMATTRS_MESSAGING_OPERATION];
+    const messagingOperation: AttributeValue | undefined = AwsSpanProcessingUtil.getMessagingOperation(spanData);
 
     const instrumentationScope: InstrumentationScope | undefined = spanData.instrumentationScope;
 
@@ -324,6 +330,12 @@ export class AwsSpanProcessingUtil {
       instrumentationScope.name.startsWith(AwsSpanProcessingUtil.AWS_SDK_INSTRUMENTATION_SCOPE_PREFIX) &&
       (messagingOperation === undefined || messagingOperation === MessagingOperationValues.PROCESS)
     );
+  }
+
+  // Prefer old semconv `messaging.operation`, fall back to new semconv `messaging.operation.type`.
+  // Both share the `publish`/`receive`/`process` values used by the checks above.
+  private static getMessagingOperation(spanData: ReadableSpan): AttributeValue | undefined {
+    return spanData.attributes[SEMATTRS_MESSAGING_OPERATION] ?? spanData.attributes[_MESSAGING_OPERATION_TYPE];
   }
 
   private static isDependencyConsumerSpan(span: ReadableSpan): boolean {
@@ -420,7 +432,10 @@ export class AwsSpanProcessingUtil {
     return (
       AwsSpanProcessingUtil.isKeyPresent(span, SEMATTRS_DB_SYSTEM) ||
       AwsSpanProcessingUtil.isKeyPresent(span, SEMATTRS_DB_OPERATION) ||
-      AwsSpanProcessingUtil.isKeyPresent(span, SEMATTRS_DB_STATEMENT)
+      AwsSpanProcessingUtil.isKeyPresent(span, SEMATTRS_DB_STATEMENT) ||
+      AwsSpanProcessingUtil.isKeyPresent(span, ATTR_DB_SYSTEM_NAME) ||
+      AwsSpanProcessingUtil.isKeyPresent(span, ATTR_DB_OPERATION_NAME) ||
+      AwsSpanProcessingUtil.isKeyPresent(span, ATTR_DB_QUERY_TEXT)
     );
   }
 

@@ -15,64 +15,49 @@ vulnerabilities:
     statement: "@opentelemetry/propagator-jaeger DoS via malformed HTTP header decoding. Fix: bump to 2.9.0, blocked on the OTel core upgrade (#499). https://avd.aquasec.com/nvd/cve-2026-59892"
     purls:
       - "pkg:npm/%40opentelemetry/propagator-jaeger@2.8.0"
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
 
   - id: CVE-2026-104872
     statement: "Temporary suppression pending OTel contrib upgrade. opentelemetry-js-contrib DB instrumentations (cassandra-driver, knex, mongoose, mysql, mysql2, oracledb, pg, tedious) information disclosure. Pulled in via @opentelemetry/auto-instrumentations-node 0.77.0, whose ^0.x ranges cannot reach the fixed versions; fix requires the auto-instrumentations-node bump tied to the OTel core upgrade (#499). https://avd.aquasec.com/nvd/cve-2026-104872"
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
 
-  - id: CVE-2026-116576
-    statement: "systeminformation command injection in the published v0.13.0 image, pulled in by @opentelemetry/instrumentation-host-metrics. Fixed in 5.33.16. Suppressed until an image with the fix is published. https://avd.aquasec.com/nvd/cve-2026-116576"
-    purls:
-      - "pkg:npm/systeminformation@5.33.11"
-    expired_at: 2026-11-30
-  - id: CVE-2026-116673
-    statement: "systeminformation information disclosure in the published v0.13.0 image, pulled in by @opentelemetry/instrumentation-host-metrics. Fixed in 5.33.14; main already ships 5.33.19 (#585). Suppressed until an image with the fix is published. https://avd.aquasec.com/nvd/cve-2026-116673"
-    purls:
-      - "pkg:npm/systeminformation@5.33.11"
-    expired_at: 2026-11-30
-  - id: CVE-2026-116674
-    statement: "systeminformation prototype pollution in the published v0.13.0 image, pulled in by @opentelemetry/instrumentation-host-metrics. Fixed in 5.33.13; main already ships 5.33.19 (#585). Suppressed until an image with the fix is published. https://avd.aquasec.com/nvd/cve-2026-116674"
-    purls:
-      - "pkg:npm/systeminformation@5.33.11"
-    expired_at: 2026-11-30
   - id: CVE-2026-128080
     statement: "Temporary suppression pending OTel core upgrade (#499). @opentelemetry/instrumentation-http does not redact sensitive query params on incoming server spans. Pulled in via @opentelemetry/auto-instrumentations-node 0.77.0, whose ^0.219.0 range cannot reach the fixed 0.222.0; the fix needs @opentelemetry/core 2.11+. https://avd.aquasec.com/nvd/cve-2026-128080"
     purls:
       - "pkg:npm/%40opentelemetry/instrumentation-http@0.219.0"
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
   - id: CVE-2026-118773
     statement: "glob DoS via incomplete cancellation. Transitive dependency; the fix is in a new major version (14.0.2). https://avd.aquasec.com/nvd/cve-2026-118773"
     purls:
       - "pkg:npm/glob@10.5.0"
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
   - id: CVE-2026-118764
     statement: "minimatch DoS via pattern expansion. Transitive dependency; the fix is in a new major version (11.0.1). https://avd.aquasec.com/nvd/cve-2026-118764"
     purls:
       - "pkg:npm/minimatch@9.0.9"
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
   - id: CVE-2026-137199
     statement: "cross-spawn command injection on Windows when spawning batch files, in the published v0.15.0 image. Pulled in via @opentelemetry/auto-instrumentations-node > @opentelemetry/resource-detector-gcp > gcp-metadata > gaxios > rimraf > glob > foreground-child. The image runs on Linux only. Fixed in 7.1.0; a fresh image build resolves 7.1.2. Remove once an image with the fix is published. https://avd.aquasec.com/nvd/cve-2026-137199"
     purls:
       - "pkg:npm/cross-spawn@7.0.6"
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
   - id: CVE-2026-140006
     statement: "minimatch.escape() output can match more or less than the literal input. Transitive dependency; the fix is in a new major version (11.0.8). https://avd.aquasec.com/nvd/cve-2026-140006"
     purls:
       - "pkg:npm/minimatch@9.0.9"
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
   - id: CVE-2026-137198
     statement: "cross-spawn argument injection on Windows via backslashes, in the published v0.15.0 image. Same dependency path and Windows-only exposure as CVE-2026-137199 (#604): @opentelemetry/auto-instrumentations-node > @opentelemetry/resource-detector-gcp > gcp-metadata > gaxios > rimraf > glob > foreground-child. The image runs on Linux only. Fixed in 7.1.0; a fresh image build resolves 7.1.2. Remove once an image with the fix is published. https://avd.aquasec.com/nvd/cve-2026-137198"
     purls:
       - "pkg:npm/cross-spawn@7.0.6"
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
   - id: CVE-2026-144291
     statement: "glob absolute `ignore` pattern silently bypassed when the root/cwd path contains braces. Transitive dependency; we do not call glob with the `ignore` option, and every version up to 14.0.5 is affected, so the fix is only in a new major version (14.0.6) - same situation as the existing CVE-2026-118773 entry. https://avd.aquasec.com/nvd/cve-2026-144291"
     purls:
       - "pkg:npm/glob@10.5.0"
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
   - id: CVE-2026-137197
     statement: "cross-spawn command injection on Windows when the command is not a plain program name or path, in the published v0.15.0 image. Third and last of the 2026-12 cross-spawn cluster, with CVE-2026-137199 (#604) and CVE-2026-137198 (#607): same dependency path, same Windows-only exposure, and the image runs on Linux only. Fixed in 7.1.1 - a higher floor than the 7.1.0 the other two need - and a fresh image build resolves 7.1.2, which clears all three. Remove once an image with the fix is published. https://avd.aquasec.com/nvd/cve-2026-137197"
     purls:
       - "pkg:npm/cross-spawn@7.0.6"
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31

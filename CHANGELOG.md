@@ -13,6 +13,14 @@ If your change does not need a CHANGELOG entry, add the "skip changelog" label t
 
 ## Unreleased
 
+- fix: on Lambda, UDP span exports larger than the 65,507 byte datagram limit are split across datagrams instead of
+  being dropped with `EMSGSIZE`; a single oversized span has its longest string attributes truncated and is marked
+  with `aws.otel.udp.truncated`. Bursts of split datagrams beyond 64 KB are paced (about one datagram per ms) so the
+  receiving endpoint does not drop them. In lite mode, `TracerProvider.forceFlush()` now returns a promise that
+  resolves once every datagram has been sent, and warnings and errors are logged when `OTEL_LOG_LEVEL` is not set
+  (previously nothing was logged, so failed sends and truncated or dropped spans were silent). Also applies to
+  `@aws/aws-distro-opentelemetry-exporter-xray-udp`
+  ([#619](https://github.com/aws-observability/aws-otel-js-instrumentation/pull/619))
 - fix: support new semantic convention attributes as fallbacks in Application Signals metrics: errors/faults from
   `http.response.status_code`; DB spans from `db.system.name`, `db.operation.name`, `db.query.text` and
   `db.namespace`; messaging from `messaging.operation.type`; and `network.peer.address`/`network.peer.port` as the last

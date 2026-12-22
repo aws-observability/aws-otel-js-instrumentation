@@ -6,6 +6,16 @@ import * as crypto from 'crypto';
 import { PresignedAwsUrlParser } from './presigned-aws-url-parser';
 import { PresignedUrlAttribution } from './presigned-url-attributor';
 import { S3PresignedUrlAttributor } from './s3-presigned-url-attributor';
+import {
+  attributeStringBytes,
+  buildPayloads,
+  DatagramQueue,
+  mappingStringValues,
+  maxPayloadSize,
+  truncateToFit,
+  TruncationCandidate,
+  TRUNCATED_ATTRIBUTE_KEY,
+} from './udp-span-payload';
 
 import {
   context as contextApi,
@@ -157,7 +167,7 @@ export interface SpanEvent {
 export interface SpanProcessor {
   onStart(span: Span, parentContext?: Context): void;
   onEnd(span: Span): void;
-  forceFlush(timeoutMillis?: number): boolean;
+  forceFlush(timeoutMillis?: number): boolean | Promise<boolean>;
   shutdown(): void;
 }
 
@@ -479,9 +489,15 @@ export class TracerProvider implements TracerProviderAPI {
     for (const sp of this._spanProcessors) sp.onEnd(span);
   }
 
-  forceFlush(timeoutMillis: number = 30000): boolean {
-    for (const sp of this._spanProcessors) sp.forceFlush(timeoutMillis);
-    return true;
+  // Resolves once every processor has flushed, including the UDP sends it started, so a caller that awaits it
+  // (the Lambda instrumentation does before the handler returns) does not let Lambda freeze the process with
+  // datagrams still queued.
+  forceFlush(timeoutMillis: number = 30000): Promise<boolean> {
+    const results = this._spanProcessors.map(sp => sp.forceFlush(timeoutMillis));
+    return Promise.all(results).then(
+      () => true,
+      () => false
+    );
   }
 
   shutdown(): void {
@@ -811,6 +827,7 @@ export class UdpExporter {
   private _host: string;
   private _port: number;
   private _socket: dgram.Socket;
+  private _queue: DatagramQueue;
 
   constructor(endpoint?: string) {
     const ep = endpoint || DEFAULT_ENDPOINT;
@@ -822,21 +839,31 @@ export class UdpExporter {
     this._socket.on('error', (err: Error) => {
       diag.error('UDP socket error', err);
     });
+    this._queue = new DatagramQueue((message, callback) =>
+      this._socket.send(message, this._port, this._host, callback)
+    );
   }
 
   sendOtlp(data: Buffer, prefix: string = 'T1U'): void {
     const message = `${PROTOCOL_HEADER}${prefix}${data.toString('base64')}`;
-    try {
-      this._socket.send(Buffer.from(message, 'utf-8'), this._port, this._host, (err: Error | null) => {
-        if (err) diag.error('Error sending OTLP UDP data', err);
-      });
-    } catch (err) {
-      diag.error('Error sending OTLP UDP data', err);
-    }
+    this._queue.push(Buffer.from(message, 'utf-8'), err => {
+      if (err) diag.error('Error sending OTLP UDP data', err);
+    });
+  }
+
+  // dgram.send() only queues the datagram (the socket binds and resolves the address asynchronously first),
+  // so this resolves once every datagram sent so far has been handed to the OS.
+  waitForSends(): Promise<void> {
+    return this._queue.whenIdle();
   }
 
   shutdown(): void {
-    this._socket.close();
+    // Closing the socket cancels sends still queued on it, so wait for them first
+    if (this._queue.pending === 0) {
+      this._socket.close();
+    } else {
+      void this._queue.whenIdle().then(() => this._socket.close());
+    }
   }
 }
 
@@ -861,8 +888,28 @@ export class UdpSpanExporter {
       // traceFlags), so checking the first span is sufficient.
       const sampled = spans.length > 0 && (spans[0].spanContext().traceFlags & TraceFlags.SAMPLED) !== 0;
       const prefix = sampled ? 'T1S' : 'T1U';
-      this._udpExporter.sendOtlp(encodeExportTraceRequest(spans), prefix);
-      return true;
+      const maxSize = maxPayloadSize(PROTOCOL_HEADER.length + prefix.length);
+      let success = true;
+      // Split by encoded size: all spans of an invocation are flushed together and may exceed one datagram
+      for (const [count, data] of buildPayloads(
+        spans,
+        encodeExportTraceRequest,
+        maxSize,
+        (span, encoded) => truncateLiteSpan(span, maxSize, encoded),
+        liteSpanMinSize
+      )) {
+        if (data === undefined) {
+          success = false;
+          continue;
+        }
+        try {
+          this._udpExporter.sendOtlp(data as Buffer, prefix);
+        } catch (err) {
+          diag.error(`Error exporting ${count} span(s) in lite SDK`, err);
+          success = false;
+        }
+      }
+      return success;
     } catch (err) {
       diag.error('Error exporting spans in lite SDK', err);
       return false;
@@ -914,9 +961,49 @@ export class UdpSpanExporter {
     return true;
   }
 
+  /** Resolves once every datagram sent so far has been handed to the OS. */
+  waitForSends(): Promise<void> {
+    return typeof this._udpExporter.waitForSends === 'function' ? this._udpExporter.waitForSends() : Promise.resolve();
+  }
+
   shutdown(): void {
     this._udpExporter.shutdown();
   }
+}
+
+// Lower bound of a lite span's encoded size, for buildPayloads
+function liteSpanMinSize(span: Span): number {
+  let total = Buffer.byteLength(span.name, 'utf-8') + attributeStringBytes(span.attributes);
+  for (const event of span.events) total += attributeStringBytes(event.attributes);
+  return total;
+}
+
+// Encode a copy of span with its longest string attributes truncated to fit in maxSize. Works on the lite
+// span's plain attribute objects and the lite encoder, so it does not load the OTLP transformer.
+function truncateLiteSpan(span: Span, maxSize: number, encoded?: Uint8Array): Buffer | undefined {
+  const attributes: Record<string, AttributeValue> = { ...span.attributes };
+  const events: SpanEvent[] = span.events.map(event => ({
+    ...event,
+    attributes: event.attributes ? { ...event.attributes } : event.attributes,
+  }));
+  // The copy inherits everything else from the original span; only attributes and events are replaced
+  const truncated: Span = Object.create(span, { attributes: { value: attributes }, events: { value: events } });
+
+  const collect = (): TruncationCandidate[] => {
+    const values = mappingStringValues(0, '', attributes);
+    events.forEach((event, eventIndex) => {
+      if (event.attributes) values.push(...mappingStringValues(0, `events[${eventIndex}].`, event.attributes));
+    });
+    return values;
+  };
+  const setMarkers = (pathsBySpan: Map<number, string[]>): void => {
+    const paths = pathsBySpan.get(0);
+    if (paths) attributes[TRUNCATED_ATTRIBUTE_KEY] = [...paths];
+  };
+
+  return truncateToFit(collect, () => encodeExportTraceRequest([truncated]), setMarkers, maxSize, 1, encoded) as
+    | Buffer
+    | undefined;
 }
 
 export class BatchingSpanProcessor implements SpanProcessor {
@@ -948,18 +1035,24 @@ export class BatchingSpanProcessor implements SpanProcessor {
     this._spans.push(span);
   }
 
-  // Timeout is accepted for interface compatibility but ignored — the UDP send is
-  // non-blocking (fire-and-forget), so there is nothing to cancel or await.
-  forceFlush(_timeoutMillis?: number): boolean {
+  // Exports synchronously, then resolves once the UDP sends have completed, or after timeoutMillis.
+  forceFlush(timeoutMillis: number = 30000): Promise<boolean> {
     if (this._spans.length > 0) {
       this._exporter.export(this._spans);
       this._spans = [];
     }
-    return true;
+    if (typeof this._exporter.waitForSends !== 'function') return Promise.resolve(true);
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<boolean>(resolve => {
+      timer = setTimeout(() => resolve(false), timeoutMillis);
+      timer.unref();
+    });
+    return Promise.race([this._exporter.waitForSends().then(() => true), timeout]).finally(() => clearTimeout(timer));
   }
 
   shutdown(): void {
-    this.forceFlush();
+    // The exporter closes its socket only after the sends started by this flush complete
+    void this.forceFlush();
     this._exporter.shutdown();
   }
 }
@@ -1109,13 +1202,13 @@ export function buildInstrumentations(): any[] {
 }
 
 export function configureLiteMode(): TracerProvider {
-  const logLevelName = (process.env.OTEL_LOG_LEVEL || '').toUpperCase();
-  if (logLevelName) {
-    const { DiagConsoleLogger, DiagLogLevel } = require('@opentelemetry/api');
-    const level = (DiagLogLevel as Record<string, number>)[logLevelName];
-    if (level !== undefined) {
-      diag.setLogger(new DiagConsoleLogger(), level);
-    }
+  // Without OTEL_LOG_LEVEL, log warnings and errors (the full SDK defaults to INFO). Otherwise lite mode would
+  // drop spans silently, e.g. a failed UDP send or a span truncated or dropped to fit in a datagram.
+  const { DiagConsoleLogger, DiagLogLevel } = require('@opentelemetry/api');
+  const logLevelName = (process.env.OTEL_LOG_LEVEL || '').trim().toUpperCase();
+  const level = logLevelName ? (DiagLogLevel as Record<string, number>)[logLevelName] : DiagLogLevel.WARN;
+  if (level !== undefined) {
+    diag.setLogger(new DiagConsoleLogger(), level);
   }
 
   const provider = new TracerProvider();

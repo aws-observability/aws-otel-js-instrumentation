@@ -1,7 +1,17 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { context, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, TraceFlags } from '@opentelemetry/api';
+import {
+  context,
+  diag,
+  DiagConsoleLogger,
+  DiagLogLevel,
+  ROOT_CONTEXT,
+  SpanKind,
+  SpanStatusCode,
+  trace,
+  TraceFlags,
+} from '@opentelemetry/api';
 import expect from 'expect';
 import * as sinon from 'sinon';
 import {
@@ -1484,6 +1494,37 @@ describe('LiteSdk - configureLiteMode', () => {
     expect(span).toBeDefined();
     span.end();
     provider.shutdown();
+  });
+
+  it('logs warnings by default so truncated or dropped spans are visible', () => {
+    const savedLevel = process.env.OTEL_LOG_LEVEL;
+    delete process.env.OTEL_LOG_LEVEL;
+    const setLogger = sinon.spy(diag, 'setLogger');
+    try {
+      const provider = configureLiteMode();
+      expect(setLogger.calledWith(sinon.match.instanceOf(DiagConsoleLogger), DiagLogLevel.WARN)).toBe(true);
+      provider.shutdown();
+    } finally {
+      setLogger.restore();
+      diag.disable();
+      if (savedLevel !== undefined) process.env.OTEL_LOG_LEVEL = savedLevel;
+    }
+  });
+
+  it('honors OTEL_LOG_LEVEL', () => {
+    const savedLevel = process.env.OTEL_LOG_LEVEL;
+    process.env.OTEL_LOG_LEVEL = ' error ';
+    const setLogger = sinon.spy(diag, 'setLogger');
+    try {
+      const provider = configureLiteMode();
+      expect(setLogger.calledWith(sinon.match.instanceOf(DiagConsoleLogger), DiagLogLevel.ERROR)).toBe(true);
+      provider.shutdown();
+    } finally {
+      setLogger.restore();
+      diag.disable();
+      if (savedLevel !== undefined) process.env.OTEL_LOG_LEVEL = savedLevel;
+      else delete process.env.OTEL_LOG_LEVEL;
+    }
   });
 
   it('honors AWS_XRAY_DAEMON_ADDRESS for the exporter endpoint', () => {

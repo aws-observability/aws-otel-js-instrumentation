@@ -1202,13 +1202,13 @@ export function buildInstrumentations(): any[] {
 }
 
 export function configureLiteMode(): TracerProvider {
-  const logLevelName = (process.env.OTEL_LOG_LEVEL || '').toUpperCase();
-  if (logLevelName) {
-    const { DiagConsoleLogger, DiagLogLevel } = require('@opentelemetry/api');
-    const level = (DiagLogLevel as Record<string, number>)[logLevelName];
-    if (level !== undefined) {
-      diag.setLogger(new DiagConsoleLogger(), level);
-    }
+  // Without OTEL_LOG_LEVEL, log warnings and errors (the full SDK defaults to INFO). Otherwise lite mode would
+  // drop spans silently, e.g. a failed UDP send or a span truncated or dropped to fit in a datagram.
+  const { DiagConsoleLogger, DiagLogLevel } = require('@opentelemetry/api');
+  const logLevelName = (process.env.OTEL_LOG_LEVEL || '').trim().toUpperCase();
+  const level = logLevelName ? (DiagLogLevel as Record<string, number>)[logLevelName] : DiagLogLevel.WARN;
+  if (level !== undefined) {
+    diag.setLogger(new DiagConsoleLogger(), level);
   }
 
   const provider = new TracerProvider();

@@ -1,11 +1,16 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { Context, Counter, Histogram, Meter, diag } from '@opentelemetry/api';
-import { ReadableSpan, Span, SpanProcessor } from '@opentelemetry/sdk-trace-base';
+import type { Context, Counter, Histogram, Meter } from '@opentelemetry/api';
+import type {
+  ReadableSpanLike as ReadableSpan,
+  SpanLike as Span,
+  SpanProcessorLike as SpanProcessor,
+} from './internal/trace-types';
 import { buildAttributes } from './span-metrics-attributes-builder';
 import { LIB_VERSION, LIB_VERSION_ATTR, SCHEMA_ATTR, SCHEMA_VERSION } from './identity';
 import * as holder from './internal/open-telemetry-holder';
+import { notice } from './internal/report';
 
 // Instrumentation scope name for the metrics this extension emits. Dotted namespace with a
 // snake_case leaf, per OpenTelemetry naming conventions (lowercase, dots as delimiter, no hyphens),
@@ -14,6 +19,10 @@ const SCOPE_NAME = 'cloudwatch.plugin.otel.span_metrics';
 
 const CALLS_METRIC = 'traces.span.metrics.calls';
 const DURATION_METRIC = 'traces.span.metrics.duration';
+
+// Brands every SpanMetricsProcessor, so "already attached" is recognized across plugin copies
+// (a second copy's class fails instanceof, and two processors would double-count).
+const SPAN_METRICS_PROCESSOR = Symbol.for('@aws/cloudwatch-plugin-otel.span-metrics-processor');
 
 // SpanMetricsConnector default boundaries expressed in seconds (spec §1).
 const DURATION_BUCKETS_SECONDS = [0.002, 0.004, 0.006, 0.008, 0.01, 0.05, 0.1, 0.2, 0.4, 0.8, 1, 1.4, 2, 5, 10, 15];
@@ -48,7 +57,7 @@ export class SpanMetricsProcessor implements SpanProcessor {
       span.setAttribute(SCHEMA_ATTR, SCHEMA_VERSION);
       span.setAttribute(LIB_VERSION_ATTR, LIB_VERSION);
     } catch (e) {
-      diag.warn('Failed to stamp span metrics attributes', e);
+      notice('Failed to stamp span metrics attributes', e);
     }
   }
 
@@ -63,7 +72,7 @@ export class SpanMetricsProcessor implements SpanProcessor {
       const [seconds, nanos] = span.duration;
       this.duration!.record(seconds + nanos / 1e9, attributes);
     } catch (e) {
-      diag.warn('Failed to record span metrics', e);
+      notice('Failed to record span metrics', e);
     }
   }
 
@@ -94,4 +103,14 @@ export class SpanMetricsProcessor implements SpanProcessor {
     this.calls = meter.createCounter(CALLS_METRIC, { unit: '{call}' });
     return true;
   }
+}
+Object.defineProperty(SpanMetricsProcessor.prototype, SPAN_METRICS_PROCESSOR, { value: true });
+
+// True for a SpanMetricsProcessor from any copy of this package.
+export function isSpanMetricsProcessor(processor: unknown): boolean {
+  return (
+    typeof processor === 'object' &&
+    processor !== null &&
+    (processor as Record<symbol, unknown>)[SPAN_METRICS_PROCESSOR] === true
+  );
 }

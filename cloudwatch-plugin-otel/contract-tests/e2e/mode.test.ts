@@ -5,6 +5,7 @@
 // generating metrics from 100% of spans while trace export stays at the sampling rate, and that the
 // schema marker is present. Attribute shape is covered separately by the family tests.
 import * as assert from 'assert';
+import * as fs from 'fs';
 import * as path from 'path';
 import { MockCollector } from './utils/mock-collector';
 import { runApp } from './utils/run-app';
@@ -16,6 +17,23 @@ const COLLECTOR_ENDPOINT = `http://localhost:${COLLECTOR_PORT}`;
 // register patch chain for Mode 1: our built register, then upstream register.
 const OUR_REGISTER = path.resolve(__dirname, '..', '..', 'build', 'src', 'register.js');
 const UPSTREAM_REGISTER = '@opentelemetry/auto-instrumentations-node/register';
+// `--import` of the package's own specifier (resolved from the working directory, this package), so
+// the exports map picks the entry as it does for users: register.mjs on Node.js 20.19+ and 22.12+,
+// the CommonJS register on older versions.
+const OUR_ESM_REGISTER = '@aws/cloudwatch-plugin-otel/register';
+
+// sdk-node >= 0.300 (with its separate ESM build) declares Node.js >= 22.15. The ESM modes are
+// skipped (reported as pending) outside that range; CommonJS modes run everywhere. Read from the
+// installed manifest, independently of the code under test.
+const SDK_NODE_VERSION: string = JSON.parse(
+  fs.readFileSync(
+    path.resolve(__dirname, '..', '..', 'node_modules', '@opentelemetry', 'sdk-node', 'package.json'),
+    'utf8'
+  )
+).version;
+const [NODE_MAJOR, NODE_MINOR] = process.versions.node.split('.').map(Number);
+const ESM_OUT_OF_ENGINES =
+  Number(SDK_NODE_VERSION.split('.')[1]) >= 300 && (NODE_MAJOR < 22 || (NODE_MAJOR === 22 && NODE_MINOR < 15));
 
 const SAMPLING_ENV = {
   OTEL_TRACES_SAMPLER: 'parentbased_traceidratio',
@@ -40,6 +58,9 @@ interface Mode {
   name: string;
   app: string;
   requires?: string[];
+  imports?: string[];
+  // ESM mode: skipped where sdk-node's engines exclude the running Node.
+  esm?: boolean;
   env: Record<string, string>;
   port: number;
   builtJs?: boolean;
@@ -71,6 +92,38 @@ const MODES: Mode[] = [
     builtJs: true,
     serviceName: 'contract-zerocode',
   },
+  {
+    name: 'zero-code (ESM app, --import)',
+    app: 'zerocode-esm-app.mjs',
+    imports: [OUR_ESM_REGISTER, UPSTREAM_REGISTER],
+    esm: true,
+    env: SAMPLING_ENV,
+    port: 8132,
+    builtJs: true,
+    serviceName: 'contract-zerocode',
+  },
+  {
+    name: 'zero-code (mixed: --require ours, --import upstream)',
+    app: 'zerocode-esm-app.mjs',
+    requires: [OUR_REGISTER],
+    imports: [UPSTREAM_REGISTER],
+    esm: true,
+    env: SAMPLING_ENV,
+    port: 8133,
+    builtJs: true,
+    serviceName: 'contract-zerocode',
+  },
+  {
+    // No --import flag: the ESM main entry imports auto-instrumentations-node's register itself.
+    name: 'zero-code (ESM app importing the upstream register, --require ours only)',
+    app: 'zerocode-esm-autoimport-app.mjs',
+    requires: [OUR_REGISTER],
+    esm: true,
+    env: SAMPLING_ENV,
+    port: 8134,
+    builtJs: true,
+    serviceName: 'contract-zerocode',
+  },
 ];
 
 describe('Contract: mode wiring', function () {
@@ -86,11 +139,15 @@ describe('Contract: mode wiring', function () {
   for (const mode of MODES) {
     describe(`mode: ${mode.name}`, () => {
       before(async function () {
+        if (mode.esm && ESM_OUT_OF_ENGINES) {
+          this.skip(); // sdk-node >= 0.300 requires Node.js >= 22.15
+        }
         this.timeout(60000);
         collector.reset();
         await runApp({
           app: mode.app,
           requires: mode.requires,
+          imports: mode.imports,
           env: mode.env,
           appPort: mode.port,
           collectorEndpoint: COLLECTOR_ENDPOINT,

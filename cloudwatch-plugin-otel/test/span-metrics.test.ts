@@ -2,20 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { diag } from '@opentelemetry/api';
+import * as report from '../src/internal/report';
+import * as resolve from '../src/internal/resolve';
 import { MeterProvider } from '@opentelemetry/sdk-metrics';
-import {
-  AlwaysOnSampler,
-  BasicTracerProvider,
-  BatchSpanProcessor,
-  InMemorySpanExporter,
-  Sampler,
-} from '@opentelemetry/sdk-trace-base';
+import { AlwaysOnSampler, BasicTracerProvider, InMemorySpanExporter, Sampler } from '@opentelemetry/sdk-trace-base';
 import * as assert from 'assert';
 import * as sinon from 'sinon';
 import { bind, withSpanMetrics } from '../src/span-metrics';
 import { AlwaysRecordSampler } from '../src/always-record-sampler';
 import { SpanMetricsProcessor } from '../src/span-metrics-processor';
 import * as holder from '../src/internal/open-telemetry-holder';
+import { expectedTraceSdk } from './test-utils';
+
+// The processor comes from the trace SDK the app's sdk-node uses (sdk-trace-base 2.x or sdk-trace
+// 3.x), not necessarily the sdk-trace-base copy these tests import; that package is found
+// independently of the loader under test.
+const { BatchSpanProcessor: ExpectedBatchSpanProcessor } = expectedTraceSdk().module;
+function isBatchSpanProcessor(p: unknown): boolean {
+  return p instanceof ExpectedBatchSpanProcessor;
+}
 
 describe('bind (holder)', () => {
   beforeEach(() => holder.resetForTest());
@@ -146,6 +151,35 @@ describe('withSpanMetrics', () => {
     }
   });
 
+  it('treats an undefined or null config as {} (JavaScript callers), like new NodeSDK() does', () => {
+    const warn = sinon.stub(diag, 'warn');
+    try {
+      for (const input of [undefined, null]) {
+        assert.deepStrictEqual(withSpanMetrics(input as any), {});
+      }
+      assert.strictEqual(warn.callCount, 2, 'the no-trace-output notice, as for {}');
+    } finally {
+      warn.restore();
+    }
+  });
+
+  it('never throws: with no trace SDK it warns (a failure, so stderr by default) and returns the config unchanged', () => {
+    // E.g. a bundled app, or a layout where neither @opentelemetry/sdk-trace nor sdk-trace-base can
+    // be loaded: the default sampler and the exporter's BatchSpanProcessor cannot be built.
+    const load = sinon.stub(resolve, 'loadTraceSdk').throws(new Error('no OpenTelemetry trace SDK found (x)'));
+    const warn = sinon.stub(report, 'warn');
+    try {
+      const config = Object.freeze({ traceExporter: new InMemorySpanExporter() });
+      const out = withSpanMetrics(config);
+      assert.strictEqual(out, config, 'the original config, untouched');
+      assert.ok(warn.calledOnce);
+      assert.match(String(warn.firstCall.args[0]), /no OpenTelemetry trace SDK found.*DISABLED/);
+    } finally {
+      warn.restore();
+      load.restore();
+    }
+  });
+
   it('F2: never mutates the input config (returns a wired shallow copy)', () => {
     const exporter = new InMemorySpanExporter();
     const input: any = { traceExporter: exporter, instrumentations: ['sentinel'] };
@@ -183,7 +217,7 @@ describe('withSpanMetrics', () => {
     const exporter = new InMemorySpanExporter();
     const out = withSpanMetrics({ spanProcessors: null, traceExporter: exporter } as any);
     assert.strictEqual(out.spanProcessors!.length, 2);
-    assert.ok(out.spanProcessors![0] instanceof BatchSpanProcessor, "user's exporter survives, wrapped");
+    assert.ok(isBatchSpanProcessor(out.spanProcessors![0]), "user's exporter survives, wrapped");
     assert.ok(out.spanProcessors![1] instanceof SpanMetricsProcessor);
   });
 
@@ -208,7 +242,7 @@ describe('withSpanMetrics', () => {
     const out = withSpanMetrics({ traceExporter: exporter } as any);
     assert.strictEqual(out.traceExporter, undefined, 'traceExporter must be removed so NodeSDK does not ignore it');
     assert.strictEqual(out.spanProcessors!.length, 2);
-    assert.ok(out.spanProcessors![0] instanceof BatchSpanProcessor, 'exporter wrapped as BatchSpanProcessor');
+    assert.ok(isBatchSpanProcessor(out.spanProcessors![0]), 'exporter wrapped as BatchSpanProcessor');
     assert.ok(out.spanProcessors![1] instanceof SpanMetricsProcessor);
   });
 
@@ -218,7 +252,7 @@ describe('withSpanMetrics', () => {
     // land in the user's exporter — rather than by reaching into SDK-private fields.
     const exporter = new InMemorySpanExporter();
     const out = withSpanMetrics({ traceExporter: exporter } as any);
-    const batch = out.spanProcessors![0] as BatchSpanProcessor;
+    const batch = out.spanProcessors![0];
     const provider = new BasicTracerProvider({ spanProcessors: [batch] });
     provider.getTracer('t').startSpan('probe').end();
     await batch.forceFlush();

@@ -1,23 +1,26 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { MeterProvider, diag } from '@opentelemetry/api';
-import { BatchSpanProcessor, Sampler, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-base';
+import type { MeterProvider } from '@opentelemetry/api';
+import type { SamplerLike, SpanExporterLike, SpanProcessorLike } from './internal/trace-types';
 import { AlwaysRecordSampler } from './always-record-sampler';
 import { SpanMetricsProcessor } from './span-metrics-processor';
 import * as holder from './internal/open-telemetry-holder';
 import { resolveEnvSamplerOrDefault } from './internal/env-sampler';
 import { normalizeSpanProcessors, TRACE_EXPORT_DISABLED_MESSAGE } from './internal/normalize-span-processors';
+import { describeError, notice, warn } from './internal/report';
+import { loadTraceSdk } from './internal/resolve';
 
 // Subset of the NodeSDK configuration this module reads/transforms. Declared structurally so the
 // module does not take a hard dependency on @opentelemetry/sdk-node (only Mode 2 users have it).
+// The trace types are structural too: any trace SDK's Sampler/SpanProcessor/SpanExporter fits.
 interface NodeSdkConfigLike {
-  sampler?: Sampler;
-  spanProcessors?: SpanProcessor[];
+  sampler?: SamplerLike;
+  spanProcessors?: SpanProcessorLike[];
   // Deprecated singular option: honored with NodeSDK precedence and converted into spanProcessors
   // (see withSpanMetrics), then removed from the config.
-  spanProcessor?: SpanProcessor;
-  traceExporter?: SpanExporter;
+  spanProcessor?: SpanProcessorLike;
+  traceExporter?: SpanExporterLike;
   [key: string]: unknown;
 }
 
@@ -34,7 +37,7 @@ export function bind(meterProvider: MeterProvider): void {
  * Mode 2 (programmatic NodeSDK): transform a NodeSDK config so the extension is wired in. The
  * config's trace output is resolved with NodeSDK's own truthiness precedence
  * (spanProcessors > spanProcessor > traceExporter; null/undefined fall through like absent — they
- * are never a "disable" signal), via the same shared normalizer the zero-code register patch uses:
+ * are never a "disable" signal):
  *
  * - spanProcessors non-empty: ours appended; losing singular/exporter removed with a warning.
  * - spanProcessors EMPTY: trace export is disabled — upstream NodeSDK registers no tracer provider
@@ -52,17 +55,24 @@ export function bind(meterProvider: MeterProvider): void {
  * On every non-abort path the sampler is wrapped to force-record: the explicit config.sampler, else
  * the OTEL_TRACES_SAMPLER(+_ARG) env sampler, else the SDK default.
  *
+ * Never throws. An undefined or null config is treated as `{}`. If the wiring fails (e.g. no trace
+ * SDK can be loaded to build the default sampler or the exporter's BatchSpanProcessor), it warns and
+ * returns the config unchanged.
+ *
  * The input object is NEVER mutated: the transform operates on a shallow copy and returns it (a
  * frozen or sealed config is fine). On the abort path the original object is returned as-is.
  * No patching. The caller still binds the MeterProvider after start via {@link bind} (the SDK
  * owns it).
  */
-export function withSpanMetrics<T extends NodeSdkConfigLike>(config: T): T {
+export function withSpanMetrics<T extends NodeSdkConfigLike>(input: T): T {
+  // JavaScript callers may pass nothing: treat it as an empty config, as `new NodeSDK()` does.
+  const config = (input ?? {}) as T;
   // Guard FIRST, so the abort path is a complete no-op — even the sampler stays unwrapped
   // (force-recording spans that no processor consumes would only add overhead). Same truthiness the
   // normalizer and NodeSDK use, so null fields fall through like absent ones.
+  // The two abort states below are the user's own configuration, so they go to diag only.
   if (!config.spanProcessors && !config.spanProcessor && !config.traceExporter) {
-    diag.warn(
+    notice(
       '[span-metrics] no traceExporter/spanProcessors (or deprecated spanProcessor) in the NodeSDK ' +
         'config; span metrics are DISABLED for this SDK and the config is unchanged, so env/default ' +
         'span export continues. To enable span metrics in programmatic mode, configure an explicit ' +
@@ -75,13 +85,24 @@ export function withSpanMetrics<T extends NodeSdkConfigLike>(config: T): T {
   // registers NO tracer provider, so spans are non-recording and no sampled trace context is
   // injected downstream. Wiring the extension in would create a recording provider and flip
   // downstream sampling decisions — abort instead, before any copy or sampler wrap, so tracing
-  // behavior stays byte-identical to upstream. (The normalizer carries the same rule for the
-  // zero-code path; this early return keeps the abort a complete no-op here.)
+  // behavior stays byte-identical to upstream.
   if (config.spanProcessors && config.spanProcessors.length === 0) {
-    diag.warn(TRACE_EXPORT_DISABLED_MESSAGE);
+    notice(TRACE_EXPORT_DISABLED_MESSAGE);
     return config;
   }
+  try {
+    return wire(config);
+  } catch (e) {
+    warn(
+      `[span-metrics] withSpanMetrics could not wire span metrics (${describeError(e)}); span metrics ` +
+        'are DISABLED and the config is unchanged.'
+    );
+    return config;
+  }
+}
 
+// The transform proper, for a config that has trace output. May throw (withSpanMetrics catches).
+function wire<T extends NodeSdkConfigLike>(config: T): T {
   // Work on a shallow copy: the caller's object is never written to (it may be frozen, shared, or
   // reused), and the deletes/overwrites below apply only to the copy we hand back.
   const cfg = { ...config };
@@ -94,14 +115,11 @@ export function withSpanMetrics<T extends NodeSdkConfigLike>(config: T): T {
   const base = cfg.sampler ?? resolveEnvSamplerOrDefault();
   cfg.sampler = AlwaysRecordSampler.create(base);
 
-  // Shared resolution with the zero-code path — one implementation of NodeSDK's precedence, one set
-  // of warnings. The env branch is unreachable here (the guard above returned already), so the
-  // env dep is the abort-safe constant.
+  // NodeSDK's precedence, one set of (configuration, so diag-only) warnings.
   normalizeSpanProcessors(cfg, {
     makeSpanMetricsProcessor: () => new SpanMetricsProcessor(),
-    wrapExporter: exporter => new BatchSpanProcessor(exporter as SpanExporter),
-    envSpanProcessors: () => undefined,
-    warn: message => diag.warn(message),
+    wrapExporter: exporter => loadTraceSdk().batchSpanProcessor(exporter as SpanExporterLike),
+    warn: message => notice(message),
   });
   return cfg;
 }
